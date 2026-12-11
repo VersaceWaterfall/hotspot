@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hotspot – 12V cable protection for RTX 50</title>
+<meta name="description" content="Hotspot watches the 16-pin power connector of GeForce RTX 50 cards and closes the GPU load when the readings turn unsafe. It also shows the true GPU hotspot temperature in a tiny overlay.">
+<link rel="icon" href="favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one left-aligned column of plain statements, each paired with the app's own rendering.
+   The thermal ruler (30 to 85 C, red from 80) is the recurring mark, because it is the app's gauge laid flat. */
+:root {
+  color-scheme: dark;
+  --bg: #0e1113;
+  --panel: #161a1d;
+  --line: #262c31;
+  --text: #eceff1;
+  --muted: #909aa3;
+  --ok: #8cc63f;
+  --warn: #f5a524;
+  --hot: #e5484d;
+  --display: "Barlow Condensed", "Bahnschrift", "DIN Alternate", "Arial Narrow", sans-serif;
+  --body: "Barlow", "Bahnschrift", "Segoe UI", system-ui, sans-serif;
+  --wide: 1120px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font-family: var(--body); font-size: 18px; line-height: 1.55;
+  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: var(--ok); text-underline-offset: 3px; }
+a:focus-visible, .btn:focus-visible { outline: 2px solid var(--ok); outline-offset: 3px; }
+.wrap { max-width: var(--wide); margin: 0 auto; padding: 0 24px; }
+
+h1, h2, h3 { font-family: var(--display); font-weight: 600; line-height: 1.05; margin: 0; text-wrap: balance; letter-spacing: 0.01em; }
+h1 { font-size: clamp(44px, 7vw, 84px); font-weight: 700; text-transform: uppercase; }
+h2 { font-size: clamp(32px, 4.2vw, 48px); text-transform: uppercase; }
+h3 { font-size: 24px; letter-spacing: 0.03em; text-transform: uppercase; }
+p { margin: 0; max-width: 62ch; }
+.lede { font-size: 21px; color: #cfd5da; }
+.muted { color: var(--muted); }
+.label { font-family: var(--display); font-weight: 600; font-size: 15px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); }
+.label.ok { color: var(--ok); }
+
+/* header */
+header.top { border-bottom: 1px solid var(--line); }
+header.top .wrap { display: flex; align-items: center; gap: 28px; flex-wrap: wrap; padding-top: 18px; padding-bottom: 18px; }
+.brand { display: flex; flex-direction: column; text-decoration: none; color: var(--text); margin-right: auto; }
+.brand b { font-family: var(--display); font-weight: 700; font-size: 30px; letter-spacing: 0.14em; line-height: 1; }
+.brand span { font-family: var(--display); font-weight: 600; font-size: 12px; letter-spacing: 0.24em; color: var(--ok); margin-top: 4px; }
+nav { display: flex; gap: 22px; flex-wrap: wrap; }
+nav a { color: var(--muted); text-decoration: none; font-size: 16px; }
+nav a:hover { color: var(--text); }
+.btn {
+  display: inline-block; font-family: var(--display); font-weight: 600; font-size: 19px; letter-spacing: 0.08em; text-transform: uppercase;
+  text-decoration: none; padding: 12px 22px; border-radius: 6px; background: var(--ok); color: #10150a; border: 1px solid var(--ok);
+}
+.btn:hover { background: #a2d957; }
+.btn.ghost { background: transparent; color: var(--text); border-color: #3a4249; }
+.btn.ghost:hover { border-color: var(--muted); background: transparent; }
+.btn.small { font-size: 16px; padding: 8px 16px; }
+
+/* hero */
+.hero .wrap { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr); gap: 56px; align-items: center; padding-top: 72px; padding-bottom: 56px; }
+.hero .copy { display: flex; flex-direction: column; gap: 24px; align-items: flex-start; }
+.hero h1 em { font-style: normal; color: var(--ok); }
+.cta { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+.hero .shot { justify-self: center; width: min(100%, 320px); filter: drop-shadow(0 30px 50px rgba(0,0,0,.55)); }
+.facts { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--muted); font-size: 16px; }
+.facts span::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); margin-right: 9px; vertical-align: middle; }
+
+/* thermal ruler */
+.ruler { padding: 6px 0 44px; }
+.ruler .bar { height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--ok) 0%, var(--ok) 40%, var(--warn) 83.6%, var(--hot) 90.9%, var(--hot) 100%); }
+.ruler .ticks { position: relative; height: 34px; margin-top: 8px; font-family: var(--display); font-weight: 600; font-size: 15px; letter-spacing: 0.08em; color: var(--muted); }
+.ruler .ticks span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.ruler .ticks span::before { content: ""; display: block; width: 1px; height: 7px; background: #46505a; margin: 0 auto 4px; }
+.ruler .ticks span:first-child { transform: none; }
+.ruler .ticks span:first-child::before, .ruler .ticks span:last-child::before { margin-left: 0; }
+.ruler .ticks span:last-child { transform: translateX(-100%); }
+.ruler .ticks span:last-child::before { margin-left: auto; margin-right: 0; }
+.ruler .ticks .red { color: var(--hot); }
+.ruler p { margin-top: 6px; font-size: 16px; }
+
+section { border-top: 1px solid var(--line); padding: 72px 0; }
+.head { display: flex; flex-direction: column; gap: 14px; margin-bottom: 40px; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px; align-items: start; }
+.stack { display: flex; flex-direction: column; gap: 18px; }
+
+/* checks table */
+.tablebox { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 17px; }
+th, td { text-align: left; padding: 13px 18px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--display); font-weight: 600; font-size: 14px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
+td.w { color: var(--warn); white-space: nowrap; }
+td.t { color: var(--hot); white-space: nowrap; }
+
+/* trip sequence */
+.steps { display: flex; flex-direction: column; gap: 20px; counter-reset: step; }
+.step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 26px 28px; display: grid; grid-template-columns: minmax(0, 440px) minmax(0, 1fr); gap: 36px; align-items: center; }
+.step .pic { display: flex; align-items: center; justify-content: center; }
+.step .txt { display: flex; flex-direction: column; gap: 10px; }
+.step h3::before { counter-increment: step; content: counter(step); color: var(--muted); margin-right: 12px; }
+.step p { color: #c9d0d6; }
+
+/* modes */
+.modes { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 40px; align-items: start; }
+.mode { display: flex; flex-direction: column; gap: 10px; }
+.mode img { align-self: flex-start; }
+.modes .col { display: flex; flex-direction: column; gap: 34px; }
+.pair { display: flex; gap: 28px; flex-wrap: wrap; align-items: flex-start; }
+
+/* themes */
+.themes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 22px; }
+.themes figure { margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.themes figcaption { font-family: var(--display); font-weight: 600; letter-spacing: 0.16em; text-transform: uppercase; font-size: 15px; color: var(--muted); }
+.themes .ghost { background: linear-gradient(135deg, #5a6d86, #1f2a38); border-radius: 12px; }
+
+/* numbers */
+.nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.num { padding: 26px 24px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.num:last-child { border-right: 0; }
+.num b { font-family: var(--display); font-weight: 600; font-size: 46px; line-height: 1; }
+.num b small { font-size: 22px; color: var(--muted); font-weight: 600; margin-left: 4px; }
+.num span { color: var(--muted); font-size: 16px; }
+
+ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; max-width: 62ch; }
+ul.plain li { padding-left: 22px; position: relative; }
+ul.plain li::before { content: ""; position: absolute; left: 0; top: 0.62em; width: 8px; height: 2px; background: var(--ok); }
+ul.plain.limits li::before { background: var(--warn); }
+ul.plain b { font-weight: 600; }
+
+ol.install { margin: 0; padding: 0; list-style: none; counter-reset: i; display: flex; flex-direction: column; gap: 18px; max-width: 62ch; }
+ol.install li { counter-increment: i; padding-left: 46px; position: relative; }
+ol.install li::before { content: counter(i); position: absolute; left: 0; top: -2px; width: 30px; height: 30px; border: 1px solid #3a4249; border-radius: 50%; font-family: var(--display); font-weight: 600; display: flex; align-items: center; justify-content: center; }
+kbd { font-family: var(--display); font-weight: 600; font-size: 0.88em; letter-spacing: 0.06em; border: 1px solid #3a4249; border-bottom-width: 2px; border-radius: 5px; padding: 1px 7px; white-space: nowrap; }
+code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 0.86em; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; }
+.note { border-left: 3px solid var(--warn); background: var(--panel); padding: 16px 20px; border-radius: 0 8px 8px 0; font-size: 17px; max-width: 62ch; }
+
+footer { border-top: 1px solid var(--line); padding: 40px 0 64px; color: var(--muted); font-size: 15px; }
+footer .wrap { display: flex; flex-direction: column; gap: 12px; }
+footer p { max-width: 80ch; }
+footer .by { font-family: var(--display); font-weight: 600; letter-spacing: 0.24em; color: var(--ok); font-size: 14px; }
+
+@media (max-width: 900px) {
+  .hero .wrap, .split, .modes { grid-template-columns: minmax(0, 1fr); }
+  .hero .wrap { padding-top: 48px; gap: 40px; }
+  .step { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 22px; }
+  .themes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nums { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .num:nth-child(2) { border-right: 0; }
+  .num:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+  section { padding: 56px 0; }
+}
+@media (max-width: 460px) {
+  body { font-size: 17px; }
+  .wrap { padding: 0 16px; }
+  nav { display: none; }
+  .ruler .ticks .opt { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top"><b>HOTSPOT</b><span>BY VERSACE WATERFALL</span></a>
+    <nav aria-label="Sections">
+      <a href="#guard">Kill switch</a>
+      <a href="#overlay">Overlay</a>
+      <a href="#install">Install</a>
+      <a href="#limits">Limits</a>
+      <a href="https://github.com/VersaceWaterfall/hotspot">Source</a>
+    </nav>
+    <a class="btn small" href="https://github.com/VersaceWaterfall/hotspot/releases/latest">Download</a>
+  </div>
+</header>
+
+<main id="top">
+
+<div class="hero">
+  <div class="wrap">
+    <div class="copy">
+      <span class="label ok">For GeForce RTX 50 series · Windows 10 and 11</span>
+      <h1>A kill switch for the <em>12V power cable</em></h1>
+      <p class="lede">Hotspot watches the 16-pin connector on your RTX 50 card up to four times a second. When the readings turn unsafe, it closes whatever is loading the GPU, so the cable stops carrying that power. It also shows the card's true hotspot temperature in a tiny overlay.</p>
+      <div class="cta">
+        <a class="btn" href="https://github.com/VersaceWaterfall/hotspot/releases/latest">Download for Windows</a>
+        <a class="btn ghost" href="#guard">How it protects</a>
+      </div>
+      <div class="facts"><span>One 6 MB setup file</span><span>No HWiNFO or other tools needed</span><span>Nothing injected into games</span></div>
+    </div>
+    <img class="shot" src="img/standard.png" width="714" height="1002" alt="The Hotspot overlay in Standard mode: a ring gauge reading 78 degrees hotspot, core and memory temperatures, fan speed, power, 16-pin voltage, and a green Protection Enabled bar.">
+  </div>
+</div>
+
+<div class="ruler">
+  <div class="wrap">
+    <div class="bar" role="img" aria-label="Temperature scale from 30 to 85 degrees Celsius. Green up to 52, amber toward 76, red from 80."></div>
+    <div class="ticks" aria-hidden="true">
+      <span style="left:0%">30 °C</span>
+      <span class="opt" style="left:18.2%">40</span>
+      <span style="left:36.4%">50</span>
+      <span class="opt" style="left:54.5%">60</span>
+      <span style="left:72.7%">70</span>
+      <span class="red" style="left:90.9%">80</span>
+      <span class="red" style="left:100%">85 °C</span>
+    </div>
+    <p class="muted">The gauge runs from 30 to 85 °C. Everything from 80 °C up is the red zone. The big number is always the hotspot, the hottest point on the GPU, not the cooler core reading most tools show.</p>
+  </div>
+</div>
+
+<section id="guard">
+  <div class="wrap">
+    <div class="head">
+      <span class="label">The kill switch</span>
+      <h2>What it watches</h2>
+      <p class="lede">A 12V-2x6 or 12VHPWR connector that is damaged or not fully seated can show up in the numbers before it shows up as smoke: the voltage at the card sags under load and the path resistance climbs. Hotspot reads those numbers from the NVIDIA driver and checks five things.</p>
+    </div>
+    <div class="tablebox">
+      <table>
+        <thead><tr><th>Check</th><th>Warns at</th><th>Acts at</th></tr></thead>
+        <tbody>
+          <tr><td>Power through the connector, 2-second average</td><td class="w">615 W</td><td class="t">660 W for 2 s</td></tr>
+          <tr><td>16-pin rail voltage under load</td><td class="w">11.60 V</td><td class="t">11.20 V for 2 s</td></tr>
+          <tr><td>Voltage drop compared with the slot's 12V rail</td><td class="w">0.45 V</td><td class="t">0.70 V for 2 s</td></tr>
+          <tr><td>Connector path resistance compared with its learned healthy value</td><td class="w">1.4 times</td><td class="t">2 times</td></tr>
+          <tr><td>Current on a single pin, on cards that report it</td><td class="w">9.2 A</td><td class="t">10.5 A</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:16px">Every threshold can be changed in the settings file. The connector is rated for 600 W and 9.5 A per pin.</p>
+
+    <div class="head" style="margin-top:64px">
+      <h2>What happens when it trips</h2>
+    </div>
+    <div class="steps">
+      <div class="step">
+        <div class="pic"><img src="img/state_warning.png" width="750" height="1146" style="width:250px" alt="Overlay with an amber border and a banner reading 12V Warning, 16-pin rail sagging 11.52 V."></div>
+        <div class="txt"><h3>Warning</h3>
+        <p>The overlay turns amber and says what it sees. Nothing is closed yet. A short sag that recovers never goes further.</p></div>
+      </div>
+      <div class="step">
+        <div class="pic"><img src="img/state_closing.png" width="750" height="282" style="width:250px" alt="Small overlay with a red banner reading 12V Unsafe, closing GPU apps, 16-pin rail at 11.08 V under load."></div>
+        <div class="txt"><h3>Close the load</h3>
+        <p>If the reading stays unsafe for two seconds, an alarm sounds and every program loading the GPU is closed. If power has not dropped, the PC goes to sleep. You choose: alarm only, close apps, sleep, or shut down.</p></div>
+      </div>
+      <div class="step">
+        <div class="pic"><img src="img/state_tripped.png" width="1260" height="282" style="width:420px" alt="Compact overlay strip with a red banner reading 12V Tripped, connector resistance times 2.3, reset with Ctrl Alt Shift R."></div>
+        <div class="txt"><h3>Stay tripped</h3>
+        <p>The guard stays latched and tells you why, so the game cannot simply be started again on a bad connector. Check the cable, then reset with <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>R</kbd>.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="proof">
+  <div class="wrap split">
+    <div class="stack">
+      <span class="label">Protection enabled</span>
+      <h2>It only says so while it can prove it</h2>
+      <p>The green shield is not a setting that was ticked once. It is shown only while the guard is switched on, is set to act, has checked the connector within the last 2.6 seconds, and that check had a live power reading. If any of that stops being true, the shield changes to <b>Alarm only</b>, <b>Protection not verified</b> or <b>Protection off</b>.</p>
+      <p>The protection runs whenever Hotspot is running, including while the overlay is closed. Turn on Start with Windows and it is active from the moment you sign in.</p>
+    </div>
+    <div class="pair">
+      <img src="img/basic.png" width="522" height="138" style="width:261px" alt="Basic mode: a small pill showing 78 degrees hotspot, 12V OK and a green shield.">
+      <img src="img/state_off.png" width="714" height="1002" style="width:238px" alt="Standard mode with protection switched off: the hotspot number is red at 83 degrees and a red bar reads Protection Off.">
+    </div>
+  </div>
+</section>
+
+<section id="overlay">
+  <div class="wrap">
+    <div class="head">
+      <span class="label">The overlay</span>
+      <h2>Four sizes, from a pill to the full picture</h2>
+      <p class="lede">Open or close it with your own shortcut. It draws over borderless and windowed games as an ordinary window, with nothing injected into the game.</p>
+    </div>
+    <div class="modes">
+      <div class="col">
+        <div class="mode"><span class="label">Basic</span><img src="img/basic.png" width="522" height="138" style="width:232px" alt="Basic mode pill."><p class="muted">Hotspot, 12V status and the shield.</p></div>
+        <div class="mode"><span class="label">Compact</span><img src="img/compact.png" width="1260" height="138" style="width:420px" alt="Compact mode: one strip with hotspot, core, power, 16-pin voltage, load, FPS and the shield."><p class="muted">One strip along the edge of the screen.</p></div>
+        <div class="mode"><span class="label">Standard</span><img src="img/standard.png" width="714" height="1002" style="width:238px" alt="Standard mode card."><p class="muted">The gauge, peak, temperatures, fan, power and the 16-pin voltage.</p></div>
+      </div>
+      <div class="mode"><span class="label">Detailed</span><img src="img/detailed.png" width="972" height="1740" style="width:360px" alt="Detailed mode: gauge, history graphs for hotspot, board power and the 16-pin rail, load, VRAM, fan, clock, voltage, power limit, and a 12V connector panel with rail, slot, drop, current and path resistance."><p class="muted">History graphs, FPS with 1 % lows, and the connector panel: rail, slot, drop, current and path resistance.</p></div>
+    </div>
+
+    <div class="head" style="margin-top:72px">
+      <h2>Eight themes</h2>
+    </div>
+    <div class="themes">
+      <figure><img src="img/theme_Carbon.png" width="714" height="1002" alt="Carbon theme."><figcaption>Carbon</figcaption></figure>
+      <figure><img src="img/theme_Aurora.png" width="714" height="1002" alt="Aurora theme."><figcaption>Aurora</figcaption></figure>
+      <figure><img src="img/theme_Ember.png" width="714" height="1002" alt="Ember theme."><figcaption>Ember</figcaption></figure>
+      <figure><img src="img/theme_Arctic.png" width="714" height="1002" alt="Arctic theme."><figcaption>Arctic</figcaption></figure>
+      <figure><img src="img/theme_Phosphor.png" width="714" height="1002" alt="Phosphor theme."><figcaption>Phosphor</figcaption></figure>
+      <figure><img src="img/theme_Synthwave.png" width="714" height="1002" alt="Synthwave theme."><figcaption>Synthwave</figcaption></figure>
+      <figure><img class="ghost" src="img/theme_Ghost.png" width="714" height="1002" alt="Ghost theme, which has no background and floats over the game."><figcaption>Ghost · no background</figcaption></figure>
+      <figure><img src="img/theme_OLED.png" width="714" height="1002" alt="OLED theme."><figcaption>OLED</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="cost">
+  <div class="wrap">
+    <div class="head">
+      <span class="label">Footprint</span>
+      <h2>Light enough to leave running</h2>
+      <p class="lede">Plain C, no runtime, no background services. Closing the overlay stops all drawing and frame counting. The cable check keeps going, and that is the part that costs anything at all.</p>
+    </div>
+    <div class="nums">
+      <div class="num"><b>0.12<small>%</small></b><span>of one CPU core with the overlay closed, on the desktop</span></div>
+      <div class="num"><b>2<small>MB</small></b><span>of private memory with the overlay closed</span></div>
+      <div class="num"><b>3–6<small>ms</small></b><span>to open the overlay from your shortcut</span></div>
+      <div class="num"><b>40<small>ms</small></b><span>typical time from launch to ready</span></div>
+    </div>
+    <p class="muted" style="margin-top:16px">Measured on an RTX 5090 with a 16-thread CPU. While a game runs and the cable is checked four times a second, the closed overlay uses 0.32 % of one core. Open in Standard mode it uses about half a percent.</p>
+  </div>
+</section>
+
+<section id="sources">
+  <div class="wrap split">
+    <div class="stack">
+      <span class="label">Where the numbers come from</span>
+      <h2>Nothing else to install</h2>
+      <ul class="plain">
+        <li><b>16-pin voltage, current and power</b> come straight from the NVIDIA driver's own power monitor, refreshed about every 100 ms. No HWiNFO, no GPU-Z.</li>
+        <li><b>Hotspot temperature.</b> RTX 50 cards hide it from the driver, so Hotspot reads it from the GPU's thermal registers through the PawnIO driver. Setup adds PawnIO if your PC does not have it.</li>
+        <li><b>FPS and 1 % lows</b> come from Windows' own present events. Nothing is injected into the game.</li>
+        <li><b>If a reading stops,</b> the guard carries on with connector power alone and the status chip changes from <b>12V OK</b> to <b>PWR OK</b>, so you can tell.</li>
+      </ul>
+    </div>
+    <div class="stack">
+      <span class="label">Settings</span>
+      <img src="img/settings.png" width="1440" height="2214" style="width:min(100%, 440px)" alt="The Hotspot settings window: protection status with live rail readings, what to do when the connector turns unsafe, a Start with Windows switch, a shortcut recorder, modes and themes.">
+      <ul class="plain">
+        <li><b>Start with Windows:</b> one switch. Starts silently in the tray, no prompt, protection on.</li>
+        <li><b>Your shortcut:</b> click the box, press your keys. A desktop icon that opens and closes the overlay is one button away.</li>
+        <li><b>Test the alarm</b> without closing anything, and ask <b>what would close</b> right now.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap split">
+    <div class="stack">
+      <span class="label">Install</span>
+      <h2>One setup file</h2>
+      <ol class="install">
+        <li>Download <b>HotspotSetup</b> from the releases page.<br><a class="btn small" href="https://github.com/VersaceWaterfall/hotspot/releases/latest" style="margin-top:10px">Go to the download</a></li>
+        <li>Run it. Windows shows a blue <b>Windows protected your PC</b> box, because the file is not code-signed. Choose <b>More info</b>, then <b>Run anyway</b>.</li>
+        <li>Setup installs Hotspot, adds the sensor driver if it is missing, and offers Start with Windows.</li>
+        <li>Hotspot opens its settings on first run and then lives in the system tray.</li>
+      </ol>
+      <p class="note">Every release comes with <code>SHA256SUMS.txt</code>. To check your download, run <code>Get-FileHash HotspotSetup-1.1.exe</code> in PowerShell and compare the result with that file.</p>
+    </div>
+    <div class="stack">
+      <span class="label">You need</span>
+      <ul class="plain">
+        <li>A GeForce RTX 50 series card with a 16-pin power connector</li>
+        <li>Windows 10 (1809 or newer) or Windows 11, 64-bit</li>
+        <li>An administrator account. Reading the hotspot needs it.</li>
+      </ul>
+      <span class="label" style="margin-top:22px">Keys</span>
+      <ul class="plain">
+        <li><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>H</kbd> open or close the overlay. Change it in Settings.</li>
+        <li><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>M</kbd> next size, <kbd>T</kbd> next theme, <kbd>P</kbd> next corner</li>
+        <li><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>K</kbd> panic: close the GPU load now</li>
+        <li><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>R</kbd> reset the guard after a trip</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="wrap">
+    <div class="head">
+      <span class="label">Read this too</span>
+      <h2>What it cannot do</h2>
+      <p class="lede">Hotspot is a second line of defence. It is not a substitute for a fully seated cable, and no software can promise a connector will never fail.</p>
+    </div>
+    <ul class="plain limits">
+      <li><b>One overloaded pin with a normal total is invisible</b> to every software monitor, this one included, unless the card measures each pin itself. A few cards do, such as the ASUS ROG Astral.</li>
+      <li><b>It has been tested on one PC so far:</b> an RTX 5090 Founders Edition on Windows 11. Other RTX 50 cards should report the same readings, but that is not proven yet.</li>
+      <li><b>The voltage reading uses driver calls NVIDIA does not document.</b> A driver update could change them. The guard then falls back to watching connector power and says so.</li>
+      <li><b>Cards with two 16-pin connectors:</b> only the first is watched by voltage.</li>
+      <li><b>Exclusive fullscreen:</b> the overlay shows over borderless and windowed games only. The protection works either way.</li>
+      <li><b>When it trips, unsaved progress in the closed game is lost.</b> That is the trade.</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span class="by">BY VERSACE WATERFALL</span>
+    <p>The full source code is on <a href="https://github.com/VersaceWaterfall/hotspot">GitHub</a>.</p>
+    <p>Hotspot uses the PawnIO driver by namazso and the Nvidia module from PawnIO.Modules (LGPL-2.1-or-later, by CapFrameX, Blacktempel and contributors). The licence texts are installed with the app.</p>
+    <p>NVIDIA, GeForce and RTX are trademarks of NVIDIA Corporation. Hotspot is not made or endorsed by NVIDIA. The software is provided as is, without warranty of any kind.</p>
+  </div>
+</footer>
+
+</body>
+</html>

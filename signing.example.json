@@ -1,0 +1,8 @@
+{
+  "mode": "azure",
+  "signtool": "C:\\path\\to\\x64\\signtool.exe",
+  "dlib": "C:\\path\\to\\x64\\Azure.CodeSigning.Dlib.dll",
+  "endpoint": "https://eus.codesigning.azure.net",
+  "account": "your-artifact-signing-account-name",
+  "profile": "your-certificate-profile-name"
+}

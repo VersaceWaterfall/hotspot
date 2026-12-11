@@ -1,0 +1,9 @@
+# build output, local settings and logs
+/build/
+# toolchains (see BUILDING.md)
+/tools/
+# the official PawnIO installer is downloaded, not committed (see third_party/README.md)
+/third_party/*.exe
+# signing configuration is per machine
+/signing.json
+/.claude/
