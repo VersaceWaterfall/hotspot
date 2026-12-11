@@ -124,3 +124,5 @@ Blacktempel and contributors). The licence texts are installed with the app.
 
 NVIDIA, GeForce and RTX are trademarks of NVIDIA Corporation. Hotspot is not made or endorsed by NVIDIA.
 The software is provided as is, without warranty of any kind.
+
+© Versace Waterfall. All rights reserved.
