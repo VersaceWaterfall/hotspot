@@ -1,0 +1,29 @@
+# Publishes the setup file on this branch as a GitHub Release.
+# Runs when the dist branch is pushed: checks the setup file against SHA256SUMS.txt, then creates
+# release v<VERSION> (tagged on main) or refreshes its files and notes if it already exists.
+name: Publish release
+on:
+  push:
+    branches: [dist]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the files
+        run: git clone --depth 1 --branch dist "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Check the setup file against its checksum
+        run: tr -d '\r' < SHA256SUMS.txt | sha256sum --check --strict -
+      - name: Publish
+        run: |
+          ver="$(tr -d '\r\n ' < VERSION)"
+          if gh release view "v$ver" >/dev/null 2>&1; then
+            gh release upload "v$ver" "HotspotSetup-$ver.exe" SHA256SUMS.txt --clobber
+            gh release edit "v$ver" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "v$ver" "HotspotSetup-$ver.exe" SHA256SUMS.txt --target main --title "Hotspot $ver" --notes-file RELEASE_NOTES.md --latest
+          fi
