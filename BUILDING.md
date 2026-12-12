@@ -125,7 +125,7 @@ below that, because every check needs real current to judge.
 | Connector power (2 s average) | 615 W | 660 W for 2 s |
 | 16-pin rail under load | 11.60 V for 1 s | 11.20 V for 2 s |
 | Rail drop against the slot rail | 0.45 V for 1 s | 0.70 V for 2 s |
-| Connector path resistance against its learned healthy value | x1.4 for 1.5 s, with 0.12 V lost | x2.0 for 2.5 s, with 0.20 V lost |
+| Connector path resistance against its learned healthy value | x1.4 for 1.5 s, with 0.12 V lost | x1.6 for 2.5 s, with 0.20 V lost |
 | Per-pin current (cards that report it) | 9.2 A | 10.5 A |
 
 On a trip: alarm, then every program loading the GPU is closed. If power has not come down, a second
@@ -149,6 +149,12 @@ Where the limits come from (Intel ATX 3.0 / 3.1 design guide, PCI-SIG CEM 5.x):
   above 20 A, and the baseline is learned over 30 s above 25 A. Six pins share the current: four doing
   the work reads about x1.5, three about x2.0. Both the smoothed value and the latest reading must be
   over, and the volts in the table must really be lost, so light loads and short dips stay quiet.
+  The cut-off was x2.0 until 1.3. At 600 W four pins already carry 12.5 A each against a 9.2 A rating,
+  so it now sits at x1.6. Because 0.20 V must also be lost, on a short low-resistance cable (about
+  2.7 milliohm) x1.6 acts from roughly 46 A (550 W) up, which is where four pins sharing the load go
+  past their rating; at lighter loads the same ratio leaves every pin inside it and only warns.
+  A settings file from an older version holds that version's default (`ResistanceTripRatio=2.000`); it
+  is moved to 1.600 once, marked by `LimitsVersion=2`. Any other saved value is kept.
 - **Pins.** Each pin is rated 9.2 A (9.5 A is the contact maker's figure).
 
 The learned baseline is saved as `PathSlotMilliohm` / `PathIdleMilliohm`. Builds before 1.2 used
@@ -160,7 +166,7 @@ matches watts within 0.7 %, 16-pin plus slot power matches NVML's board power wi
 from 12.18 V idle to 12.04 V at 25 A, and the path reads 2.6 to 2.8 milliohm. Full load (48 A) has not
 been measured.
 
-`hotspot.exe --guard-selftest <file>` runs 15 scripted fault scenarios through the guard logic.
+`hotspot.exe --guard-selftest <file>` runs 17 scripted fault scenarios through the guard logic.
 `hotspot.exe --rail-log <file> [--seconds N]` writes four readings a second as CSV: the driver's rail
 readings, HWiNFO's if it is running with Shared Memory Support, and what the guard concluded from them
 (it closes nothing).
@@ -202,6 +208,36 @@ hitch); test presents and a second swap chain do not change the number; 1 % low 
 [--fps-app name]` writes what the counter measured once a second (it uses its own session names, so it
 can run beside the overlay).
 
+## Placing the overlay
+
+Five preset spots (tray menu, Position; Ctrl+Alt+Shift+P cycles them), or any spot at all: *Move the
+overlay* in Settings, *Drag it to any spot* in the tray menu, or `hotspot.exe --move`.
+
+- **Move mode.** The overlay is normally click-through (`WS_EX_TRANSPARENT`), so a game gets every
+  click. Move mode drops that style and the overlay follows the mouse while a button is held. It ends
+  when the overlay is dropped, on a right-click, when the button that started it is pressed again, or
+  by itself after a minute, so it cannot be left swallowing clicks.
+- **Edges.** Within 10 px (at 100 % scaling) of a screen edge or the taskbar's edge it clings to it.
+- **What is saved.** `Position=5` with `X` / `Y`, plus `AnchorRight` / `AnchorBottom`: the edges
+  nearest the screen's own edges are the ones kept, so a bigger mode or size grows towards the middle
+  of the screen. Whatever its size, it is pulled back onto the screen it is on.
+
+## Plain options (Plain mode only)
+
+The cog at the top right of the Plain overlay opens a small panel (also: tray menu, *Plain overlay
+options*, or `hotspot.exe --plain-options`).
+
+- **Readings.** A tick box per row, saved by name: `[Plain] Hide=clock,vcore,limit`. The words are
+  `core memory peak power rail slot drop current resistance load vram fan clock vcore limit fps low
+  guard protection action`. The hotspot row cannot be switched off. *Cable guard* and *Protection*
+  come back by themselves while there is a warning or a trip, or while protection is not fully on.
+  With both FPS rows off, the frame counter is not started.
+- **Size.** `[Plain] ScalePercent`, 50 to 250 in steps of 5 from the slider (mouse wheel works too).
+  It applies to Plain only; the other modes keep the tray menu's Size.
+- **The button.** The overlay never takes the mouse, so the cog's click target is a second window of
+  its own: 20 x 20 design pixels at alpha 1 of 255, invisible, and present only while the Plain
+  overlay is on screen. Everything else in the overlay still passes clicks through.
+
 ## Cost (measured on an RTX 5090 / 16-thread CPU, exact CPU cycles)
 
 | State | CPU | Memory |
@@ -235,16 +271,19 @@ Sent to the running copy (about 40 to 60 ms for the whole command; `--toggle`, `
     hotspot.exe --mode basic|compact|standard|detailed|plain|next
     hotspot.exe --theme <name>|next
     hotspot.exe --next-position
+    hotspot.exe --move              move mode on / off: drag the overlay to any spot
+    hotspot.exe --plain-options     switches to Plain and opens its options panel
     hotspot.exe --test-alarm        dry run of the alarm, closes nothing
     hotspot.exe --reset-guard
-    hotspot.exe --snapshot          saves hotspot_overlay.png / hotspot_settings.png in the settings folder
+    hotspot.exe --snapshot          saves hotspot_overlay.png / hotspot_settings.png / hotspot_plain_options.png
+                                    in the settings folder, and logs where each window is
     hotspot.exe --exit              also turns the protection off
 
 Tools:
 
     hotspot.exe --dump <file>                  sensor readout
     hotspot.exe --kill-targets <file>          what the kill switch would close right now
-    hotspot.exe --guard-selftest <file>        15 scripted fault scenarios through the guard
+    hotspot.exe --guard-selftest <file>        17 scripted fault scenarios through the guard
     hotspot.exe --rail-log <file>              rail readings and the guard's conclusions, four a second
     hotspot.exe --fps-log <file>               what the FPS counter measured, once a second
     hotspot.exe --render-test <folder>         theme and settings preview sheets
@@ -271,6 +310,7 @@ checksum and publishes them as a GitHub Release tagged on `main`.
 - The sleep / shut-down step after a trip.
 - Any card other than an RTX 5090 Founders Edition, and any antivirus other than Bitdefender.
 - The rail readings and the path-resistance check above 305 W (25 A): the test load cannot go higher.
+  That includes the x1.6 cut-off: at 25 A the estimate wandered about 15 % either side of its median.
 - FPS in exclusive fullscreen, in games with anti-cheat, and above 300 fps (the driver caps this PC).
 
 ## Limits

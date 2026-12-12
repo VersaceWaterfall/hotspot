@@ -14,12 +14,14 @@
 #define TIMER_BLINK 1
 #define TIMER_TRIM  2
 #define TIMER_WATCH 3
+#define TIMER_MOVE  4
+#define GEAR_TITLE  L"HotspotPlainOptionsButton"
 #define TASK_NAME   L"Hotspot Overlay"
 #define MUTEX_NAME  L"Local\\HotspotOverlay.Instance"
 #define CTRL_TITLE  L"HotspotOverlayControl"
 // A second launch with a command (--mode, --theme, --toggle, --exit ...) is forwarded to the running overlay.
 // Look-and-feel commands may come from any process of this user; the rest need the overlay's own rights.
-enum { RC_TOGGLE = 1, RC_MODE, RC_THEME, RC_POSITION, RC_SETTINGS, RC_OPEN, RC_CLOSE, RC_EXIT = 10, RC_TEST_ALARM, RC_RESET_GUARD, RC_SNAPSHOT, RC_TEST_STALL };
+enum { RC_TOGGLE = 1, RC_MODE, RC_THEME, RC_POSITION, RC_SETTINGS, RC_OPEN, RC_CLOSE, RC_MOVE, RC_PLAIN_OPTIONS, RC_EXIT = 10, RC_TEST_ALARM, RC_RESET_GUARD, RC_SNAPSHOT, RC_TEST_STALL };
 static UINT s_cmd_msg, s_cmd_admin_msg;
 
 wchar_t g_dir[MAX_PATH], g_data[MAX_PATH];
@@ -34,6 +36,8 @@ static CRITICAL_SECTION s_logcs;
 static int      s_elevated, s_task_cached = -1;
 static HINSTANCE s_inst;
 static HWND     g_set;                          // settings window: exists only while it is open
+static HWND     g_popt;                         // Plain options panel: likewise
+static HWND     g_gear;                         // click target over the Plain overlay's options button: exists only while that overlay is showing
 static HANDLE   g_wake;                         // wakes the worker for an immediate full sample
 static volatile LONG64 g_beat_ms;               // guard thread heartbeat (GetTickCount64)
 static volatile LONG g_power_live, g_counters_ok = -1, g_settings_open, g_cmd_stall;
@@ -285,7 +289,8 @@ static DWORD WINAPI worker(LPVOID arg) {
             t_slow = t;
             sensors_slow(&s);
             // Frames are counted only while the overlay is open in a mode that shows them: closed costs nothing.
-            int want = g_cfg.show_fps && s_elevated && g_cfg.mode != MODE_MICRO && g_cfg.visible;
+            int want = g_cfg.show_fps && s_elevated && g_cfg.mode != MODE_MICRO && g_cfg.visible
+                       && !(g_cfg.mode == MODE_PLAIN && (g_cfg.plain_hide >> PR_FPS & 1) && (g_cfg.plain_hide >> PR_LOW & 1));
             if (fps_on == 1 && (!want || fps_pref != g_cfg.fps_engine)) { fps_stop(); fps_on = 0; }
             if (fps_on == -1 && (!g_cfg.show_fps || fps_pref != g_cfg.fps_engine)) fps_on = 0;      // off and on again, or another engine: retry
             if (want && fps_on == 0) {
@@ -328,6 +333,13 @@ static DWORD WINAPI worker(LPVOID arg) {
 // --------------------------------------------------------------- overlay ----
 static HDC s_dc; static HBITMAP s_bmp, s_old; static void* s_bits; static int s_w, s_h;
 static int s_blink, s_dragging, s_tray_temp = -9999, s_tray_state = -1;
+static float s_scale = 1.0f;                    // the scale the overlay was last drawn at
+static POINT s_drag_cur, s_drag_win;            // where the mouse and the overlay's corner were when a drag began
+static int s_gear_w, s_gear_h, s_gear_down;
+static void settings_refresh(void);
+static void plainopt_refresh(void);
+static void plainopt_open(void);
+static SettingsUI s_ui;
 static uint32_t s_hash;
 static NOTIFYICONDATAW s_nid; static UINT s_taskbar_created;
 static HRESULT (WINAPI *pGetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
@@ -336,7 +348,7 @@ static HMONITOR s_mons[16]; static int s_nmons;
 static BOOL CALLBACK mon_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM p) { (void)dc; (void)r; (void)p; if (s_nmons < 16) s_mons[s_nmons++] = m; return TRUE; }
 
 static HMONITOR target_monitor(void) {
-    if (g_cfg.corner == POS_CUSTOM) { POINT p = { g_cfg.x + 20, g_cfg.y + 20 }; return MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); }
+    if (g_cfg.corner == POS_CUSTOM) { POINT p = { g_cfg.x + (g_cfg.anchor_r ? -20 : 20), g_cfg.y + (g_cfg.anchor_b ? -20 : 20) }; return MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); }
     s_nmons = 0; EnumDisplayMonitors(NULL, NULL, mon_cb, 0);
     POINT o = { 0, 0 }; HMONITOR prim = MonitorFromPoint(o, MONITOR_DEFAULTTOPRIMARY);
     for (int i = 1; i < s_nmons; i++) if (s_mons[i] == prim) { s_mons[i] = s_mons[0]; s_mons[0] = prim; }
@@ -361,11 +373,12 @@ static int ensure_surface(int w, int h) {
 static uint32_t fnv(uint32_t h, const void* p, int n) { const uint8_t* b = p; while (n--) { h ^= *b++; h *= 16777619u; } return h; }
 static uint32_t view_hash(void) {
     const Snapshot* s = &g_view; uint32_t h = 2166136261u;
-    int v[24], n = 0;
+    int v[40], n = 0;
 #define Q(x, k) v[n++] = VALID(x) ? (int)((x) * (k) + 0.5f) : -77777
     v[n++] = g_cfg.mode; v[n++] = g_cfg.theme; v[n++] = g_cfg.scale_pct; v[n++] = g_cfg.opacity_pct; v[n++] = g_cfg.locked;
     v[n++] = g_cfg.fahrenheit; v[n++] = g_cfg.show_fps; v[n++] = s_blink; v[n++] = s->g_state; v[n++] = s->g_blind;
     v[n++] = s->g_enabled; v[n++] = s->rail_fresh; v[n++] = s->fps_ok; v[n++] = s->prot; v[n++] = s->g_action;
+    v[n++] = g_cfg.plain_scale_pct; v[n++] = (int)g_cfg.plain_hide; v[n++] = g_cfg.gear_hot;
     Q(s->hotspot, 1); Q(s->core, 1); Q(s->power_w, 1); Q(s->util, 1);
     if (g_cfg.mode != MODE_MICRO) { Q(s->rail_v, 100); Q(s->fps, 1); }
     if (g_cfg.mode >= MODE_STANDARD) { Q(s->memjn, 1); Q(s->fan_rpm, 0.1f); Q(s->hot_max, 1); Q(s->vram_used, 10); }
@@ -375,11 +388,54 @@ static uint32_t view_hash(void) {
     return fnv(h, s->g_reason, lstrlenW(s->g_reason) * (int)sizeof(wchar_t));
 }
 
+// Plain mode has a size of its own, set from its options panel.
+static int eff_scale_pct(void) { return g_cfg.mode == MODE_PLAIN ? g_cfg.plain_scale_pct : g_cfg.scale_pct; }
+
+// Plain mode's options button. The overlay itself never takes the mouse (a game gets every click), so the button is
+// a second, tiny window laid over the cog the overlay draws: a sheet at alpha 1 of 255, which cannot be seen but is
+// enough for Windows to deliver the mouse to it. It exists only while the Plain overlay is on screen.
+static void gear_sync(void) {
+    if (g_cfg.mode != MODE_PLAIN || !g_cfg.visible || !g_ovl || !IsWindowVisible(g_ovl)) {
+        if (g_gear) { HWND g = g_gear; g_gear = NULL; g_cfg.gear_hot = 0; s_gear_down = 0; DestroyWindow(g); }
+        return;
+    }
+    int gx, gy, gw, gh; render_plain_gear(s_scale, &gx, &gy, &gw, &gh);
+    RECT r; GetWindowRect(g_ovl, &r);
+    if (!g_gear) {
+        g_gear = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"HotspotOverlayWnd", GEAR_TITLE,
+                                 WS_POPUP, 0, 0, 1, 1, NULL, NULL, s_inst, NULL);
+        if (!g_gear) return;
+        s_gear_w = s_gear_h = 0;
+    }
+    if (gw != s_gear_w || gh != s_gear_h) {
+        BITMAPINFO bi; ZeroMemory(&bi, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = gw; bi.bmiHeader.biHeight = -gh;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = NULL; HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (bmp && bits) {
+            for (int i = 0; i < gw * gh; i++) ((uint32_t*)bits)[i] = 0x01000000u;
+            HBITMAP old = (HBITMAP)SelectObject(dc, bmp);
+            POINT src = { 0, 0 }, dst = { r.left + gx, r.top + gy }; SIZE sz = { gw, gh };
+            BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+            HDC screen = GetDC(NULL);
+            UpdateLayeredWindow(g_gear, screen, &dst, &sz, dc, &src, 0, &bf, ULW_ALPHA);
+            ReleaseDC(NULL, screen);
+            SelectObject(dc, old);
+            s_gear_w = gw; s_gear_h = gh;
+        }
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+    SetWindowPos(g_gear, HWND_TOPMOST, r.left + gx, r.top + gy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
+}
+
 static void present(int force) {
     if (!g_ovl) return;
     if (!g_cfg.visible) {
         if (IsWindowVisible(g_ovl)) {
             ShowWindow(g_ovl, SW_HIDE);
+            gear_sync();
             // closed means closed: the picture's memory goes back to Windows too (it is rebuilt in a few ms on open)
             if (s_bmp) { SelectObject(s_dc, s_old); DeleteObject(s_bmp); s_bmp = NULL; s_bits = NULL; s_w = s_h = 0; }
             SetTimer(g_msg, TIMER_TRIM, 2500, NULL);
@@ -394,7 +450,8 @@ static void present(int force) {
     MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(mon, &mi);
     UINT dx = 96, dy = 96;
     if (pGetDpiForMonitor) pGetDpiForMonitor(mon, 0, &dx, &dy);
-    float scale = g_cfg.scale_pct / 100.0f * dx / 96.0f;
+    float scale = eff_scale_pct() / 100.0f * dx / 96.0f;
+    s_scale = scale;
 
     int w, hh; render_measure(&g_cfg, &g_view, scale, &w, &hh);
     if (!ensure_surface(w, hh)) return;
@@ -407,7 +464,16 @@ static void present(int force) {
     case POS_BL: dst.x = mi.rcWork.left + mg;                              dst.y = mi.rcWork.bottom - mg - hh; break;
     case POS_BR: dst.x = mi.rcWork.right - mg - w;                         dst.y = mi.rcWork.bottom - mg - hh; break;
     case POS_TC: dst.x = (mi.rcMonitor.left + mi.rcMonitor.right - w) / 2; dst.y = mi.rcMonitor.top + mg; break;
-    case POS_CUSTOM: dst.x = g_cfg.x;                                      dst.y = g_cfg.y; break;
+    case POS_CUSTOM:
+        // A spot chosen by dragging. The edges nearest the screen's own edges are the ones that stay put, so a change
+        // of mode or size grows towards the middle of the screen, and it can never end up off the screen it is on.
+        dst.x = g_cfg.anchor_r ? g_cfg.x - w : g_cfg.x;
+        dst.y = g_cfg.anchor_b ? g_cfg.y - hh : g_cfg.y;
+        if (dst.x + w > mi.rcMonitor.right) dst.x = mi.rcMonitor.right - w;
+        if (dst.x < mi.rcMonitor.left) dst.x = mi.rcMonitor.left;
+        if (dst.y + hh > mi.rcMonitor.bottom) dst.y = mi.rcMonitor.bottom - hh;
+        if (dst.y < mi.rcMonitor.top) dst.y = mi.rcMonitor.top;
+        break;
     default:     dst.x = mi.rcMonitor.right - mg - w;                      dst.y = mi.rcMonitor.top + mg; break;
     }
     POINT src = { 0, 0 }; SIZE sz = { w, hh };
@@ -417,6 +483,7 @@ static void present(int force) {
     ReleaseDC(NULL, screen);
     if (!IsWindowVisible(g_ovl)) ShowWindow(g_ovl, SW_SHOWNOACTIVATE);
     SetWindowPos(g_ovl, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    gear_sync();
 }
 
 // "Protection enabled" is only claimed while it can be shown to be true right now:
@@ -444,12 +511,72 @@ static void balloon(const wchar_t* title, const wchar_t* body, DWORD icon) {
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
-static void set_locked(int locked) {
-    g_cfg.locked = locked;
+// Move mode: the overlay stops being click-through and can be dragged to any spot on any screen. It ends when the
+// overlay is dropped, on a right-click, when the button that started it is pressed again, or by itself after a minute
+// (an overlay left in this state would swallow the clicks meant for whatever is under it).
+static void move_mode(int on) {
+    if (on && !g_cfg.visible) { g_cfg.visible = 1; if (g_wake) SetEvent(g_wake); }
+    g_cfg.locked = !on;
     LONG_PTR ex = GetWindowLongPtrW(g_ovl, GWL_EXSTYLE);
-    ex = locked ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+    ex = on ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT);
     SetWindowLongPtrW(g_ovl, GWL_EXSTYLE, ex);
+    if (on) SetTimer(g_msg, TIMER_MOVE, 60000, NULL); else KillTimer(g_msg, TIMER_MOVE);
     present(1);
+    settings_refresh(); plainopt_refresh();
+}
+static int snap1(int v, int size, int lo, int hi, int sn) {
+    if (abs(v - lo) <= sn) return lo;
+    if (abs(v + size - hi) <= sn) return hi - size;
+    return v;
+}
+static void drag_begin(LPARAM l) {
+    POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ClientToScreen(g_ovl, &p);
+    RECT r; GetWindowRect(g_ovl, &r);
+    s_drag_cur = p; s_drag_win.x = r.left; s_drag_win.y = r.top; s_dragging = 1;
+    SetCapture(g_ovl);
+}
+static void drag_move(LPARAM l) {
+    POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ClientToScreen(g_ovl, &p);
+    RECT r; GetWindowRect(g_ovl, &r);
+    int w = r.right - r.left, hh = r.bottom - r.top;
+    int x = s_drag_win.x + p.x - s_drag_cur.x, y = s_drag_win.y + p.y - s_drag_cur.y;
+    POINT c = { x + w / 2, y + hh / 2 };
+    HMONITOR mon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    if (GetMonitorInfoW(mon, &mi)) {                             // clings to a screen edge or the taskbar's edge when brought close
+        UINT dx = 96, dy = 96;
+        if (pGetDpiForMonitor) pGetDpiForMonitor(mon, 0, &dx, &dy);
+        int sn = (int)(10 * dx / 96);
+        x = snap1(x, w, mi.rcWork.left, mi.rcWork.right, sn);  x = snap1(x, w, mi.rcMonitor.left, mi.rcMonitor.right, sn);
+        y = snap1(y, hh, mi.rcWork.top, mi.rcWork.bottom, sn); y = snap1(y, hh, mi.rcMonitor.top, mi.rcMonitor.bottom, sn);
+    }
+    SetWindowPos(g_ovl, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    gear_sync();
+}
+static void drag_end(void) {
+    if (!s_dragging) return;
+    s_dragging = 0;
+    if (GetCapture() == g_ovl) ReleaseCapture();
+    RECT r; GetWindowRect(g_ovl, &r);
+    if (r.left != s_drag_win.x || r.top != s_drag_win.y) {       // a click that moved nothing changes nothing
+        HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi; mi.cbSize = sizeof mi;
+        g_cfg.anchor_r = g_cfg.anchor_b = 0;
+        if (GetMonitorInfoW(mon, &mi)) {
+            g_cfg.anchor_r = (r.left + r.right) / 2 > (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
+            g_cfg.anchor_b = (r.top + r.bottom) / 2 > (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+        }
+        g_cfg.x = g_cfg.anchor_r ? r.right : r.left; g_cfg.y = g_cfg.anchor_b ? r.bottom : r.top;
+        g_cfg.corner = POS_CUSTOM;
+        if (g_set) { lstrcpyW(s_ui.note, L"Position saved. The overlay keeps this spot in every mode."); s_ui.note_ok = 1; }
+    }
+    int moved = g_cfg.corner == POS_CUSTOM && (r.left != s_drag_win.x || r.top != s_drag_win.y);
+    move_mode(0);                                                // redraws, which pulls it back if it was dropped partly off the screen
+    if (moved && GetWindowRect(g_ovl, &r)) {                     // so what is kept is where it really ended up
+        g_cfg.x = g_cfg.anchor_r ? r.right : r.left; g_cfg.y = g_cfg.anchor_b ? r.bottom : r.top;
+        logf_(L"overlay moved by hand: %ls %ls corner at %d,%d", g_cfg.anchor_b ? L"bottom" : L"top", g_cfg.anchor_r ? L"right" : L"left", g_cfg.x, g_cfg.y);
+    }
+    config_save(&g_cfg, s_ini);
 }
 
 // ------------------------------------------------------------------ tray ----
@@ -491,7 +618,8 @@ static void register_hotkeys(void) {
 enum { ID_MODE = 1000, ID_THEME = 1100, ID_POS = 1200, ID_SIZE = 1300, ID_OPAC = 1400, ID_RATE = 1500,
        ID_G_ON = 1600, ID_G_ACT = 1610, ID_G_SOUND = 1620, ID_G_THROTTLE, ID_G_TEST, ID_G_TARGETS, ID_G_RESET, ID_G_RELEARN, ID_G_LOG,
        ID_FPS_ENGINE = 1650,
-       ID_VISIBLE = 1700, ID_FPS, ID_FAHR, ID_DRAG, ID_MONITOR, ID_AUTOSTART, ID_ELEVATE, ID_ADMIN_NOW, ID_HELP, ID_EXIT, ID_SETTINGS };
+       ID_VISIBLE = 1700, ID_FPS, ID_FAHR, ID_DRAG, ID_MONITOR, ID_AUTOSTART, ID_ELEVATE, ID_ADMIN_NOW, ID_HELP, ID_EXIT, ID_SETTINGS,
+       ID_PLAIN_OPTS, ID_PLAIN_ALL, ID_PLAIN_APPLY, ID_PLAIN_ROW = 1800 };
 static const int SIZES[] = { 75, 100, 125, 150, 175, 200 };
 static const int OPACS[] = { 40, 55, 70, 85, 100 };
 static const int RATES[] = { 500, 1000, 2000, 5000 };
@@ -513,6 +641,7 @@ static void show_menu(void) {
     sub = CreatePopupMenu();
     for (int i = 0; i < MODE_COUNT; i++) add(sub, ID_MODE + i, render_mode_name(i), g_cfg.mode == i);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Mode");
+    if (g_cfg.mode == MODE_PLAIN) add(m, ID_PLAIN_OPTS, L"Plain overlay options\x2026", 0);
     sub = CreatePopupMenu();
     for (int i = 0; i < render_theme_count(); i++) add(sub, ID_THEME + i, render_theme_name(i), g_cfg.theme == i);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Theme");
@@ -521,11 +650,11 @@ static void show_menu(void) {
     for (int i = 0; i < 5; i++) add(sub, ID_POS + i, pos[i], g_cfg.corner == i);
     AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
     add(sub, ID_MONITOR, L"Next monitor", 0);
-    add(sub, ID_DRAG, L"Unlock to drag with the mouse", !g_cfg.locked);
+    add(sub, ID_DRAG, g_cfg.locked ? L"Drag it to any spot\x2026" : L"Drag it now (right-click it to cancel)", g_cfg.corner == POS_CUSTOM || !g_cfg.locked);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Position");
     sub = CreatePopupMenu();
-    for (int i = 0; i < 6; i++) { _snwprintf(b, 96, L"%d%%", SIZES[i]); add(sub, ID_SIZE + i, b, g_cfg.scale_pct == SIZES[i]); }
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Size");
+    for (int i = 0; i < 6; i++) { _snwprintf(b, 96, L"%d%%", SIZES[i]); add(sub, ID_SIZE + i, b, eff_scale_pct() == SIZES[i]); }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, g_cfg.mode == MODE_PLAIN ? L"Size (Plain overlay)" : L"Size");
     sub = CreatePopupMenu();
     for (int i = 0; i < 5; i++) { _snwprintf(b, 96, L"%d%%", OPACS[i]); add(sub, ID_OPAC + i, b, g_cfg.opacity_pct == OPACS[i]); }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Opacity");
@@ -645,7 +774,6 @@ static void show_targets(void) {
 }
 
 static void settings_open(void);
-static void settings_refresh(void);
 
 static void on_command(int id) {
     int save = 1;
@@ -653,7 +781,14 @@ static void on_command(int id) {
     if (id >= ID_FPS_ENGINE && id < ID_FPS_ENGINE + FPS_ENGINE_COUNT) g_cfg.fps_engine = id - ID_FPS_ENGINE;
     else if (id >= ID_THEME && id < ID_THEME + render_theme_count()) g_cfg.theme = id - ID_THEME;
     else if (id >= ID_POS && id < ID_POS + 5) g_cfg.corner = id - ID_POS;
-    else if (id >= ID_SIZE && id < ID_SIZE + 6) g_cfg.scale_pct = SIZES[id - ID_SIZE];
+    else if (id >= ID_SIZE && id < ID_SIZE + 6) { if (g_cfg.mode == MODE_PLAIN) g_cfg.plain_scale_pct = SIZES[id - ID_SIZE]; else g_cfg.scale_pct = SIZES[id - ID_SIZE]; }
+    else if (id >= ID_PLAIN_ROW && id < ID_PLAIN_ROW + PR_COUNT) {
+        int r = id - ID_PLAIN_ROW;
+        // FPS is off for every mode: ticking it here means "I want it", so it comes on
+        if ((r == PR_FPS || r == PR_LOW) && !g_cfg.show_fps) { g_cfg.show_fps = 1; g_cfg.plain_hide &= ~(1u << r); }
+        else g_cfg.plain_hide ^= 1u << r;
+        if (g_wake) SetEvent(g_wake);
+    }
     else if (id >= ID_OPAC && id < ID_OPAC + 5) g_cfg.opacity_pct = OPACS[id - ID_OPAC];
     else if (id >= ID_RATE && id < ID_RATE + 4) g_cfg.interval_ms = RATES[id - ID_RATE];
     else if (id >= ID_G_ACT && id < ID_G_ACT + ACT_COUNT) g_cfg.guard.action = id - ID_G_ACT;
@@ -669,7 +804,10 @@ static void on_command(int id) {
     case ID_SETTINGS:  settings_open(); save = 0; break;
     case ID_FPS:       g_cfg.show_fps = !g_cfg.show_fps; break;
     case ID_FAHR:      g_cfg.fahrenheit = !g_cfg.fahrenheit; break;
-    case ID_DRAG:      set_locked(!g_cfg.locked); save = 0; break;
+    case ID_DRAG:      if (s_dragging) drag_end(); else move_mode(g_cfg.locked); save = 0; break;
+    case ID_PLAIN_OPTS: plainopt_open(); save = 0; break;
+    case ID_PLAIN_ALL: g_cfg.plain_hide = 0; if (g_wake) SetEvent(g_wake); break;
+    case ID_PLAIN_APPLY: break;
     case ID_MONITOR:
         g_cfg.monitor = (g_cfg.monitor + 1) % (s_nmons > 0 ? s_nmons : 1);
         if (g_cfg.corner == POS_CUSTOM) g_cfg.corner = POS_TR;
@@ -694,7 +832,7 @@ static void on_command(int id) {
         if (run_elevated(L"--elevated", 0)) { DestroyWindow(g_msg); return; }
         g_mutex = CreateMutexW(NULL, TRUE, MUTEX_NAME); save = 0; break;
     case ID_HELP:      show_help(); save = 0; break;
-    case ID_EXIT:      if (g_set) DestroyWindow(g_set); DestroyWindow(g_msg); return;
+    case ID_EXIT:      if (g_set) DestroyWindow(g_set); if (g_popt) DestroyWindow(g_popt); DestroyWindow(g_msg); return;
     default: save = 0; break;
     }
     prot_refresh();
@@ -702,12 +840,13 @@ static void on_command(int id) {
     if (s_open_t0 > 0) { logf_(L"overlay opened in %.1f ms", (now_s() - s_open_t0) * 1000.0); s_open_t0 = 0; }
     tray_update(1);
     settings_refresh();
+    if (g_popt && g_cfg.mode != MODE_PLAIN) DestroyWindow(g_popt);      // its options belong to Plain mode only
+    plainopt_refresh();
     if (save) PostMessageW(g_msg, WM_APP_SAVECFG, 0, 0);      // the screen first, the disk after
 }
 
 // -------------------------------------------------------------- settings ----
 // A real window only while it is open: nothing is allocated or drawn otherwise.
-static SettingsUI s_ui;
 static HDC s_sdc; static HBITMAP s_sbmp, s_sold; static void* s_sbits; static int s_sw, s_sh;
 static float s_sscale = 1.0f;
 
@@ -812,6 +951,10 @@ static void settings_click(int id) {
     case SX_TEST:      on_command(ID_G_TEST); break;
     case SX_TARGETS:   on_command(ID_G_TARGETS); break;
     case SX_SHOW:      on_command(ID_VISIBLE); break;
+    case SX_MOVE:
+        on_command(ID_DRAG);
+        if (!g_cfg.locked) { lstrcpyW(s_ui.note, L"Drag the overlay to any spot on any screen. It locks in place when you let go."); s_ui.note_ok = 1; }
+        break;
     case SX_DRIVER:    driver_install(); break;
     case SX_DESKTOP:   lstrcpyW(s_ui.note, desktop_shortcut() ? L"\"Hotspot overlay\" is on your desktop: open it to show or hide the overlay." : L"The desktop shortcut could not be created."); s_ui.note_ok = 1; break;
     }
@@ -910,6 +1053,154 @@ static void settings_open(void) {
     SetForegroundWindow(g_set);
 }
 
+// ------------------------------------------------------- Plain options ------
+// The panel behind the cog in the Plain overlay: which readings it shows, and its size. Like the settings window
+// it is a real window only while it is open.
+static SettingsUI s_pui;
+static HDC s_pdc; static HBITMAP s_pbmp, s_pold; static void* s_pbits; static int s_pw, s_ph, s_pslide;
+static float s_pscale = 1.0f;
+
+static void plainopt_refresh(void) { if (g_popt) InvalidateRect(g_popt, NULL, FALSE); }
+static int plainopt_hit(int x, int y) {
+    for (int i = s_pui.nhits - 1; i >= 0; i--) {
+        const HitRect* r = &s_pui.hits[i];
+        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) return r->id;
+    }
+    return 0;
+}
+static void plainopt_size(int pct) {
+    if (pct < PLAIN_SCALE_MIN) pct = PLAIN_SCALE_MIN;
+    if (pct > PLAIN_SCALE_MAX) pct = PLAIN_SCALE_MAX;
+    if (pct == g_cfg.plain_scale_pct) return;
+    g_cfg.plain_scale_pct = pct;
+    present(1); plainopt_refresh();                             // the overlay follows the slider as it moves; the file is written on release
+}
+static void plainopt_slide(int x) {
+    if (s_pui.slider_w <= 0) return;
+    float f = (x - s_pui.slider_x) / s_pui.slider_w;
+    plainopt_size(PLAIN_SCALE_MIN + (int)floorf(f * (PLAIN_SCALE_MAX - PLAIN_SCALE_MIN) / 5.0f + 0.5f) * 5);
+}
+static void plainopt_click(int id) {
+    if (id >= PX_ROW && id < PX_ROW + PR_COUNT) on_command(ID_PLAIN_ROW + id - PX_ROW);
+    else switch (id) {
+    case PX_ALL:       on_command(ID_PLAIN_ALL); break;
+    case PX_SIZE_DOWN: plainopt_size(g_cfg.plain_scale_pct - 5); on_command(ID_PLAIN_APPLY); break;
+    case PX_SIZE_UP:   plainopt_size(g_cfg.plain_scale_pct + 5); on_command(ID_PLAIN_APPLY); break;
+    case PX_MOVE:      on_command(ID_DRAG); break;
+    case PX_SETTINGS:  settings_open(); break;
+    }
+}
+static LRESULT CALLBACK plainproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT cr; GetClientRect(h, &cr);
+        if (cr.right > 0 && cr.bottom > 0) {
+            if (!s_pbits || cr.right != s_pw || cr.bottom != s_ph) {
+                if (!s_pdc) s_pdc = CreateCompatibleDC(NULL);
+                if (s_pbmp) { SelectObject(s_pdc, s_pold); DeleteObject(s_pbmp); s_pbmp = NULL; s_pbits = NULL; }
+                BITMAPINFO bi; ZeroMemory(&bi, sizeof bi);
+                bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = cr.right; bi.bmiHeader.biHeight = -cr.bottom;
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+                s_pbmp = CreateDIBSection(s_pdc, &bi, DIB_RGB_COLORS, &s_pbits, NULL, 0);
+                if (s_pbmp) { s_pold = (HBITMAP)SelectObject(s_pdc, s_pbmp); s_pw = cr.right; s_ph = cr.bottom; } else s_pbits = NULL;
+            }
+            if (s_pbits) {
+                Snapshot v = g_view; v.prot = protection_state();
+                render_plain_options(s_pbits, s_pw, s_ph, &g_cfg, &v, &s_pui, s_pscale);
+                BitBlt(dc, 0, 0, s_pw, s_ph, s_pdc, 0, 0, SRCCOPY);
+            }
+        }
+        EndPaint(h, &ps);
+        return 0; }
+    case WM_MOUSEMOVE: {
+        int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        if (s_pslide) { plainopt_slide(x); return 0; }
+        int id = plainopt_hit(x, y);
+        if (id != s_pui.hover) { s_pui.hover = id; InvalidateRect(h, NULL, FALSE); }
+        TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 }; TrackMouseEvent(&tme);
+        return 0; }
+    case WM_MOUSELEAVE: if (s_pui.hover && !s_pslide) { s_pui.hover = 0; InvalidateRect(h, NULL, FALSE); } return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(NULL, s_pui.hover ? IDC_HAND : IDC_ARROW)); return TRUE; }
+        break;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        int x = (short)LOWORD(l), id = plainopt_hit(x, (short)HIWORD(l));
+        if (id == PX_SLIDER) { s_pslide = 1; SetCapture(h); plainopt_slide(x); }
+        else plainopt_click(id);
+        return 0; }
+    case WM_LBUTTONUP: case WM_CAPTURECHANGED:
+        if (s_pslide) {
+            s_pslide = 0;
+            if (m == WM_LBUTTONUP) ReleaseCapture();
+            on_command(ID_PLAIN_APPLY);
+        }
+        return 0;
+    case WM_MOUSEWHEEL: plainopt_size(g_cfg.plain_scale_pct + ((short)HIWORD(w) > 0 ? 5 : -5)); on_command(ID_PLAIN_APPLY); return 0;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY:
+        if (s_pbmp) { SelectObject(s_pdc, s_pold); DeleteObject(s_pbmp); s_pbmp = NULL; s_pbits = NULL; }
+        if (s_pdc) { DeleteDC(s_pdc); s_pdc = NULL; }
+        ZeroMemory(&s_pui, sizeof s_pui); s_pslide = 0;
+        g_popt = NULL;
+        SetTimer(g_msg, TIMER_TRIM, 3000, NULL);                 // hand the window's memory back
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+// The cog opens it; pressing the cog again while it is in front closes it.
+static void plainopt_open(void) {
+    if (g_popt) {
+        if (GetForegroundWindow() == g_popt) DestroyWindow(g_popt);
+        else { ShowWindow(g_popt, SW_RESTORE); SetForegroundWindow(g_popt); }
+        return;
+    }
+    if (g_cfg.mode != MODE_PLAIN) return;
+    static int registered;
+    if (!registered) {
+        WNDCLASSEXW wc; ZeroMemory(&wc, sizeof wc);
+        wc.cbSize = sizeof wc; wc.lpfnWndProc = plainproc; wc.hInstance = s_inst; wc.lpszClassName = L"HotspotPlainOptionsWnd";
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.style = CS_DBLCLKS;
+        wc.hIcon = LoadIconW(s_inst, MAKEINTRESOURCEW(1));       // only the lean build carries an icon resource
+        if (wc.hIcon) wc.hIconSm = wc.hIcon;
+        else { wc.hIcon = render_app_icon(GetSystemMetrics(SM_CXICON)); wc.hIconSm = render_app_icon(GetSystemMetrics(SM_CXSMICON)); }
+        RegisterClassExW(&wc); registered = 1;
+    }
+    RECT o; POINT cp; GetCursorPos(&cp);
+    if (!g_ovl || !IsWindowVisible(g_ovl) || !GetWindowRect(g_ovl, &o)) { o.left = o.right = cp.x; o.top = o.bottom = cp.y; }
+    HMONITOR mon = MonitorFromRect(&o, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(mon, &mi);
+    UINT dx = 96, dy = 96;
+    if (pGetDpiForMonitor) pGetDpiForMonitor(mon, 0, &dx, &dy);
+    float sc = dx / 96.0f, room = ((mi.rcWork.bottom - mi.rcWork.top) - 64.0f * sc) / PLAINOPT_H;
+    if (sc > room) sc = room;                                    // always fits the screen it opens on
+    if (sc < 0.6f) sc = 0.6f;
+    s_pscale = sc;
+    int cw = (int)(PLAINOPT_W * sc + 0.5f), ch = (int)(PLAINOPT_H * sc + 0.5f);
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    g_popt = CreateWindowExW(0, L"HotspotPlainOptionsWnd", L"Hotspot \x2013 Plain overlay", style, 0, 0, cw + 16, ch + 40, NULL, NULL, s_inst, NULL);
+    if (!g_popt) return;
+    RECT wr, cr; GetWindowRect(g_popt, &wr); GetClientRect(g_popt, &cr);
+    int ww = (wr.right - wr.left) + (cw - cr.right), wh = (wr.bottom - wr.top) + (ch - cr.bottom), gap = (int)(14 * sc);
+    // beside the overlay, on the side that has the room, never on top of it
+    int x = (o.left + o.right) / 2 > (mi.rcWork.left + mi.rcWork.right) / 2 ? o.left - gap - ww : o.right + gap, y = o.top;
+    if (x + ww > mi.rcWork.right) x = mi.rcWork.right - ww;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y + wh > mi.rcWork.bottom) y = mi.rcWork.bottom - wh;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    SetWindowPos(g_popt, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HRESULT (WINAPI *setattr)(HWND, DWORD, const void*, DWORD) = dwm ? (void*)GetProcAddress(dwm, "DwmSetWindowAttribute") : NULL;
+    BOOL dark = TRUE;
+    if (setattr) setattr(g_popt, 20 /* dark title bar */, &dark, sizeof dark);
+    ShowWindow(g_popt, SW_SHOW);
+    SetForegroundWindow(g_popt);
+}
+
 // ------------------------------------------------------------ window proc ---
 static void alarm_tick(void) {
     static int n;
@@ -933,6 +1224,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (alarm && !timer_on) { SetTimer(g_msg, TIMER_BLINK, 400, NULL); timer_on = 1; }
         if (!alarm && timer_on) { KillTimer(g_msg, TIMER_BLINK); timer_on = 0; s_blink = 0; }
         if (alarm && !g_cfg.visible) { g_cfg.visible = 1; }          // an alarm always shows itself
+        if (g_cfg.gear_hot) {                                        // the cog's highlight never outlives the mouse being on it
+            POINT cp; RECT gr;
+            if (!g_gear || !GetCursorPos(&cp) || !GetWindowRect(g_gear, &gr) || !PtInRect(&gr, cp)) { g_cfg.gear_hot = 0; s_gear_down = 0; }
+        }
         prot_refresh();
         present(0); tray_update(0);
         if (g_set) InvalidateRect(g_set, NULL, FALSE);
@@ -941,6 +1236,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SETTINGS: settings_open(); return 0;
     case WM_TIMER:
         if (w == TIMER_BLINK) alarm_tick();
+        else if (w == TIMER_MOVE) { if (!s_dragging) move_mode(0); }           // nobody dragged it: back to click-through
         else if (w == TIMER_TRIM) { KillTimer(h, TIMER_TRIM); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
         else if (w == TIMER_WATCH) {                 // independent of the guard thread: notices if that thread stops
             int p = protection_state();
@@ -969,20 +1265,33 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) show_menu();
         return 0;
     case WM_COMMAND: on_command(LOWORD(w)); return 0;
-    case WM_NCHITTEST: if (h == g_ovl && !g_cfg.locked) return HTCAPTION; break;
-    case WM_ENTERSIZEMOVE: if (h == g_ovl) s_dragging = 1; break;
-    case WM_EXITSIZEMOVE:
-        if (h == g_ovl) {
-            RECT r; GetWindowRect(g_ovl, &r);
-            s_dragging = 0; g_cfg.corner = POS_CUSTOM; g_cfg.x = r.left; g_cfg.y = r.top;
-            set_locked(1); config_save(&g_cfg, s_ini);
+    // The overlay takes the mouse only in move mode; the Plain options button is a window of its own (see gear_sync).
+    case WM_MOUSEACTIVATE: if (h != g_msg) return MA_NOACTIVATE; break;
+    case WM_LBUTTONDOWN:
+        if (h == g_ovl && !g_cfg.locked) { drag_begin(l); return 0; }
+        if (g_gear && h == g_gear) { s_gear_down = 1; return 0; }
+        break;
+    case WM_MOUSEMOVE:
+        if (h == g_ovl && s_dragging) { drag_move(l); return 0; }
+        if (g_gear && h == g_gear && !g_cfg.gear_hot) {
+            g_cfg.gear_hot = 1;
+            TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, h, 0 }; TrackMouseEvent(&tme);
+            present(1);
         }
         break;
+    case WM_MOUSELEAVE: if (g_gear && h == g_gear) { s_gear_down = 0; if (g_cfg.gear_hot) { g_cfg.gear_hot = 0; present(1); } } break;
+    case WM_LBUTTONUP:
+        if (h == g_ovl && s_dragging) { drag_end(); return 0; }
+        if (g_gear && h == g_gear && s_gear_down) { s_gear_down = 0; plainopt_open(); return 0; }
+        break;
+    case WM_RBUTTONUP: if (h == g_ovl && !g_cfg.locked && !s_dragging) { move_mode(0); return 0; } break;   // "leave it where it is"
+    case WM_CAPTURECHANGED: if (h == g_ovl && s_dragging) drag_end(); break;
+    case WM_SETCURSOR: if (g_gear && h == g_gear) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE; } break;
     case WM_DISPLAYCHANGE: case WM_DPICHANGED: case WM_SETTINGCHANGE:
         if (h == g_msg) present(1);
         break;
     case WM_ENDSESSION: if (w) config_save(&g_cfg, s_ini); break;
-    case WM_CLOSE: if (g_set) DestroyWindow(g_set); DestroyWindow(g_msg); return 0;   // either window closing ends the app cleanly
+    case WM_CLOSE: if (g_set) DestroyWindow(g_set); if (g_popt) DestroyWindow(g_popt); DestroyWindow(g_msg); return 0;   // either window closing ends the app cleanly
     case WM_DESTROY:
         if (h == g_msg) { Shell_NotifyIconW(NIM_DELETE, &s_nid); PostQuitMessage(0); }
         return 0;
@@ -998,12 +1307,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case RC_SETTINGS: settings_open(); break;
             case RC_OPEN:     if (!g_cfg.visible) on_command(ID_VISIBLE); break;
             case RC_CLOSE:    if (g_cfg.visible) on_command(ID_VISIBLE); break;
+            case RC_MOVE:     on_command(ID_DRAG); break;
+            case RC_PLAIN_OPTIONS:
+                if (g_cfg.mode != MODE_PLAIN) on_command(ID_MODE + MODE_PLAIN);
+                if (!g_cfg.visible) on_command(ID_VISIBLE);
+                if (!g_popt) plainopt_open();
+                break;
             }
             return 0;
         }
         else if (m == s_cmd_admin_msg && s_cmd_admin_msg && h == g_msg) {
             switch ((int)w) {
-            case RC_EXIT:        if (g_set) DestroyWindow(g_set); DestroyWindow(g_msg); break;
+            case RC_EXIT:        if (g_set) DestroyWindow(g_set); if (g_popt) DestroyWindow(g_popt); DestroyWindow(g_msg); break;
             case RC_TEST_ALARM:  InterlockedExchange(&g_cmd_sim, 1); break;
             case RC_RESET_GUARD: InterlockedExchange(&g_cmd_ack, 1); break;
             case RC_TEST_STALL:  InterlockedExchange(&g_cmd_stall, 1); break;      // freezes the guard thread for 6 s to prove the watchdog notices
@@ -1014,6 +1329,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 _snwprintf(p, MAX_PATH, L"%lshotspot_settings.png", g_data);
                 if (g_set) { InvalidateRect(g_set, NULL, FALSE); UpdateWindow(g_set); }
                 if (g_set && s_sbits) { render_save_png(p, s_sbits, s_sw, s_sh); } else DeleteFileW(p);
+                _snwprintf(p, MAX_PATH, L"%lshotspot_plain_options.png", g_data);
+                if (g_popt) { InvalidateRect(g_popt, NULL, FALSE); UpdateWindow(g_popt); }
+                if (g_popt && s_pbits) { render_save_png(p, s_pbits, s_pw, s_ph); } else DeleteFileW(p);
+                {   RECT o = { 0, 0, 0, 0 }, gr = { 0, 0, 0, 0 }, pr = { 0, 0, 0, 0 };
+                    if (g_ovl && IsWindowVisible(g_ovl)) GetWindowRect(g_ovl, &o);
+                    if (g_gear) GetWindowRect(g_gear, &gr);
+                    if (g_popt) GetWindowRect(g_popt, &pr);
+                    logf_(L"snapshot: overlay at %ld,%ld size %ldx%ld, position %d (x %d y %d, right %d bottom %d), move mode %d, mode %d, Plain size %d%% hidden 0x%X, "
+                          L"options button at %ld,%ld size %ldx%ld, options panel at %ld,%ld size %ldx%ld",
+                          o.left, o.top, o.right - o.left, o.bottom - o.top, g_cfg.corner, g_cfg.x, g_cfg.y, g_cfg.anchor_r, g_cfg.anchor_b, !g_cfg.locked, g_cfg.mode,
+                          g_cfg.plain_scale_pct, g_cfg.plain_hide, gr.left, gr.top, gr.right - gr.left, gr.bottom - gr.top, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top);
+                }
                 logf_(L"snapshot: overlay %ls, settings %ls, protection state %d, shortcut vk 0x%02X mod 0x%X, start with Windows %d",
                       g_cfg.visible ? L"open" : L"closed", g_set ? L"open" : L"closed", protection_state(), g_cfg.hk_vk[HK_TOGGLE], g_cfg.hk_mod[HK_TOGGLE], task_exists());
                 break; }
@@ -1209,6 +1536,15 @@ static int cli_render_test(const wchar_t* dir, float scale, int stress) {
         render_settings(tmp, sw, sh, &c, &ss, &ui, scale);
         _snwprintf(p, MAX_PATH, L"%ls\\settings_%d_%ls.png", dir, th, render_theme_name(th));
         render_save_png(p, tmp, sw, sh);
+
+        // the Plain options panel in this theme, with a few rows off, a hover and (odd themes) move mode
+        Config pc = c; pc.mode = MODE_PLAIN; pc.plain_scale_pct = 50 + th * 25; pc.locked = !(th % 2);
+        pc.plain_hide = th == 0 ? 0 : (0x15555u << (th % 2)) & ((1u << PR_COUNT) - 1);
+        ZeroMemory(&ui, sizeof ui); ui.hover = th == 1 ? PX_ROW + PR_FAN : th == 2 ? PX_SLIDER : th == 3 ? PX_ALL : 0;
+        int pw = (int)(PLAINOPT_W * scale), ph = (int)(PLAINOPT_H * scale);
+        render_plain_options(tmp, pw, ph, &pc, &ss, &ui, scale);
+        _snwprintf(p, MAX_PATH, L"%ls\\plainopt_%d_%ls.png", dir, th, render_theme_name(th));
+        render_save_png(p, tmp, pw, ph);
     }
     free(sheet); free(tmp);
     return 0;
@@ -1247,6 +1583,20 @@ static int cli_render_shots(const wchar_t* dir, float scale) {
     }
     SettingsUI ui; ZeroMemory(&ui, sizeof ui);
     fake_snapshot(&s, 0);
+    // Plain with some readings switched off, and the panel that does it
+    c.theme = 0; c.mode = MODE_PLAIN; c.plain_scale_pct = 115;
+    c.plain_hide = 1u << PR_MEMORY | 1u << PR_SLOT | 1u << PR_DROP | 1u << PR_PATHR | 1u << PR_CLOCK | 1u << PR_VCORE | 1u << PR_LIMIT | 1u << PR_LOW | 1u << PR_ACTION;
+    render_measure(&c, &s, scale, &w, &h);
+    ZeroMemory(tmp, (size_t)w * h * 4);
+    render_draw(tmp, w, h, &c, &s, scale, 1);
+    _snwprintf(p, MAX_PATH, L"%ls\\plain_custom.png", dir); p[MAX_PATH - 1] = 0;
+    bad += !render_save_png(p, tmp, w, h);
+    w = (int)(PLAINOPT_W * scale); h = (int)(PLAINOPT_H * scale);
+    ZeroMemory(tmp, (size_t)w * h * 4);
+    render_plain_options(tmp, w, h, &c, &s, &ui, scale);
+    _snwprintf(p, MAX_PATH, L"%ls\\plain_options.png", dir); p[MAX_PATH - 1] = 0;
+    bad += !render_save_png(p, tmp, w, h);
+    c.plain_hide = 0; c.plain_scale_pct = 100;
     ui.autostart = 1; lstrcpyW(ui.hotkey, L"Ctrl + Alt + Shift + H");
     c.theme = 0; c.mode = MODE_STANDARD;
     w = (int)(SETTINGS_W * scale); h = (int)(SETTINGS_H * scale);
@@ -1310,9 +1660,11 @@ static int cli_guard_selftest(const wchar_t* path) {
         L"12 driver rail at 4 readings/s: 0.75 s dip to 11.0 V, a load transient (expect nothing)",
         L"13 uneven pins at full load: path resistance x1.45, 0.19 V lost (expect WARN only)",
         L"14 long thin cable, healthy: 0.33 V lost at full load from the first minute (expect only BASELINE)",
-        L"15 healthy 6 mOhm cable: baseline learned at 350 W, then 600 W and warming up 15 % (expect only BASELINE)" };
+        L"15 healthy 6 mOhm cable: baseline learned at 350 W, then 600 W and warming up 15 % (expect only BASELINE)",
+        L"16 four of six pins carrying the load: path resistance x1.75, 0.23 V lost (expect WARN, TRIP x1.7)",
+        L"17 the same x1.7 path at 260 W: 0.11 V lost, every pin still inside its rating (expect only BASELINE)" };
     int fails = 0;
-    for (int sc = 0; sc < 15; sc++) {
+    for (int sc = 0; sc < 17; sc++) {
         Guard g; guard_init(&g);
         GuardCfg c; guard_defaults(&c);
         if (sc == 7) c.action = ACT_ALARM;
@@ -1344,6 +1696,12 @@ static int cli_guard_selftest(const wchar_t* path) {
                 float a = p * 0.97f / 11.9f;
                 for (int k = 0; k < 3; k++) { v = 12.05f - 0.010f - R * a; a = p * 0.97f / v; }
                 break; }
+            case 15: if (t > 100) v = 11.80f; break;             // 0.13 V -> 0.23 V at the same current
+            case 16: if (t > 100) {                              // the load drops to 260 W while the path is at x1.7
+                float a = 21.0f; p = 260.0f;
+                for (int k = 0; k < 3; k++) { v = 12.047f - 0.00346f * 1.7f * a; a = p * 0.97f / v; }
+                }
+                break;
             case 9: in.pin_n = 6; for (int k = 0; k < 6; k++) in.pin_a[k] = gaming ? 7.2f : 1.0f; if (t > 100 && !killed) in.pin_a[2] = 9.6f; if (t > 110 && !killed) in.pin_a[2] = 11.0f; break;
             }
             if (killed && sc != 2) p = 70.0f;                    // scenario 3: the load refuses to die
@@ -1355,9 +1713,10 @@ static int cli_guard_selftest(const wchar_t* path) {
             if (ev) { st_log(f, t, ev, &g); seen |= ev; }
             if (ev & GE_TRIP) killed = 1;
         }
-        static const int expect[15] = { GE_BASELINE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_TRIP | GE_KILL2 | GE_FINAL, GE_BASELINE,
+        static const int expect[17] = { GE_BASELINE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_TRIP | GE_KILL2 | GE_FINAL, GE_BASELINE,
             GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, 0, 0, GE_BASELINE | GE_WARN | GE_TRIP, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE,
-            GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE, GE_BASELINE | GE_WARN, GE_BASELINE, GE_BASELINE };
+            GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE, GE_BASELINE | GE_WARN, GE_BASELINE, GE_BASELINE,
+            GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE };
         int mask = GE_WARN | GE_TRIP | GE_KILL2 | GE_FINAL | GE_SAFE | GE_BASELINE;
         int ok = ((seen & mask) == expect[sc]) && (sc != 6 || max_blind);
         if (sc == 2) ok = ((seen & mask) & ~GE_WARN) == expect[sc];   // a warning on the way up is acceptable
@@ -1395,6 +1754,8 @@ static int remote_command(int argc, wchar_t** argv) {
     else if (arg_value(argc, argv, L"--close")) kind = RC_CLOSE;
     else if (arg_value(argc, argv, L"--settings")) kind = RC_SETTINGS;
     else if (arg_value(argc, argv, L"--next-position")) kind = RC_POSITION;
+    else if (arg_value(argc, argv, L"--move")) kind = RC_MOVE;
+    else if (arg_value(argc, argv, L"--plain-options")) kind = RC_PLAIN_OPTIONS;
     else if ((a = arg_value(argc, argv, L"--mode")))  { kind = RC_MODE;  val = name_index(a, render_mode_name, MODE_COUNT); }
     else if ((a = arg_value(argc, argv, L"--theme"))) { kind = RC_THEME; val = name_index(a, render_theme_name, render_theme_count()); }
     if (!kind) return -1;

@@ -766,64 +766,115 @@ static void draw_detailed(RC* rc, const Config* c, const Snapshot* s, ARGB edge)
 #define PLAIN_ROW 15
 #define PLAIN_GAP 6
 #define PLAIN_MAX 24
+#define PLAIN_GEAR_CX (PLAIN_W - 19)    // the options button: a small cog at the right end of the name line
+#define PLAIN_GEAR_CY 18
+#define PLAIN_GEAR_HIT 10               // half the side of the square that takes its click
 typedef struct { const wchar_t* lab; wchar_t val[32], unit[24]; ARGB col; int gap, word; } PlainRow;
+typedef struct { PlainRow* r; int n, group; unsigned hide; PlainRow spare; } PlainList;
 
-static PlainRow* prow(PlainRow* r, int* n, const wchar_t* lab, const wchar_t* unit, ARGB col, int gap) {
-    PlainRow* p = &r[*n < PLAIN_MAX - 1 ? (*n)++ : PLAIN_MAX - 1];
-    p->lab = lab; p->col = col; p->gap = gap; p->word = 0; p->val[0] = 0; lstrcpynW(p->unit, unit, 24);
+// The readings that can be switched off, in PR_* order: the word used in hotspot.ini, and the name in the options panel.
+static const struct { const wchar_t* key; const wchar_t* name; } PLAIN_ROWS[PR_COUNT] = {
+    { L"core", L"Core" }, { L"memory", L"Memory" }, { L"peak", L"Peak" }, { L"power", L"Board power" }, { L"rail", L"16-pin rail" },
+    { L"slot", L"Slot rail" }, { L"drop", L"Drop" }, { L"current", L"Current" }, { L"resistance", L"Path resistance" },
+    { L"load", L"Load" }, { L"vram", L"VRAM" }, { L"fan", L"Fan" }, { L"clock", L"Clock" }, { L"vcore", L"Vcore" }, { L"limit", L"Power limit" },
+    { L"fps", L"FPS" }, { L"low", L"1% low" }, { L"guard", L"Cable guard" }, { L"protection", L"Protection" }, { L"action", L"If unsafe" } };
+const wchar_t* render_plain_row_key(int row) { return PLAIN_ROWS[row < 0 || row >= PR_COUNT ? 0 : row].key; }
+
+// id < 0: a row that cannot be switched off. A switched-off row is still filled in, into a spare slot that is never drawn.
+static PlainRow* prow(PlainList* l, int id, int group, const wchar_t* lab, const wchar_t* unit, ARGB col) {
+    PlainRow* p = &l->spare;
+    if (id < 0 || !(l->hide >> id & 1)) {
+        p = &l->r[l->n < PLAIN_MAX - 1 ? l->n : PLAIN_MAX - 1];
+        p->gap = l->n > 0 && group != l->group;                  // a little air where one group of readings ends and the next begins
+        if (l->n < PLAIN_MAX - 1) l->n++;
+        l->group = group;
+    }
+    p->lab = lab; p->col = col; p->word = 0; p->val[0] = 0; lstrcpynW(p->unit, unit, 24);
     return p;
 }
-// The same readings Detailed shows, in the same order of importance. Returns the number of rows.
+// The same readings Detailed shows, in the same order of importance, less the ones switched off. Returns the number of rows.
 static int plain_rows(const Config* c, const Snapshot* s, const Theme* th, PlainRow* r) {
-    int n = 0; float t = disp_temp(s); PlainRow* p;
+    PlainList l; l.r = r; l.n = 0; l.group = 0; l.hide = c->plain_hide;
+    // The two guard rows may be hidden while all is well, never while they have something to say:
+    // a warning or a trip, or protection that is not fully on.
+    if (s->g_enabled && s->g_state != GS_OK) l.hide &= ~(1u << PR_GUARD);
+    if (s->prot != PROT_ON) l.hide &= ~(1u << PR_PROT);
+    float t = disp_temp(s); PlainRow* p;
     static const wchar_t* acts[] = { L"ALARM", L"CLOSE GPU APPS", L"CLOSE + SLEEP", L"CLOSE + SHUT DOWN" };
-    p = prow(r, &n, temp_label(s), L"", num_color(th, t), 0);                   fmt_temp(p->val, t, c, 0);
-    if (VALID(s->hotspot)) { p = prow(r, &n, L"CORE", L"", th->text, 0);        fmt_temp(p->val, s->core, c, 1); }
-    p = prow(r, &n, L"MEMORY", L"", th->text, 0);                               fmt_temp(p->val, s->memjn, c, 0);
-    p = prow(r, &n, L"PEAK", L"", temp_color(th, s->hot_max), 0);               fmt_temp(p->val, s->hot_max, c, 0);
+    p = prow(&l, -1, 0, temp_label(s), L"", num_color(th, t));                        fmt_temp(p->val, t, c, 0);
+    if (VALID(s->hotspot)) { p = prow(&l, PR_CORE, 0, L"CORE", L"", th->text);        fmt_temp(p->val, s->core, c, 1); }
+    p = prow(&l, PR_MEMORY, 0, L"MEMORY", L"", th->text);                             fmt_temp(p->val, s->memjn, c, 0);
+    p = prow(&l, PR_PEAK, 0, L"PEAK", L"", temp_color(th, s->hot_max));               fmt_temp(p->val, s->hot_max, c, 0);
 
     ARGB vc = s->g_state == GS_OK ? th->text : state_color(th, s);
-    p = prow(r, &n, L"BOARD POWER", L"W", th->text, 1);                         fmt_f(p->val, L"%.0f", s->power_w);
+    p = prow(&l, PR_POWER, 1, L"BOARD POWER", L"W", th->text);                        fmt_f(p->val, L"%.0f", s->power_w);
     if (s->rail_fresh) {
-        p = prow(r, &n, L"16-PIN RAIL", L"V", vc, 0);                           fmt_f(p->val, L"%.2f", s->rail_v);
-        p = prow(r, &n, L"SLOT RAIL", L"V", th->text, 0);                       fmt_f(p->val, L"%.2f", s->slot_v);
-        p = prow(r, &n, L"DROP", L"mV", vc, 0);
+        p = prow(&l, PR_RAIL, 1, L"16-PIN RAIL", L"V", vc);                           fmt_f(p->val, L"%.2f", s->rail_v);
+        p = prow(&l, PR_SLOT, 1, L"SLOT RAIL", L"V", th->text);                       fmt_f(p->val, L"%.2f", s->slot_v);
+        p = prow(&l, PR_DROP, 1, L"DROP", L"mV", vc);
         if (VALID(s->g_drop)) _snwprintf(p->val, 32, L"%.0f", fabsf(s->g_drop) < 0.0005f ? 0.0f : s->g_drop * 1000.0f); else lstrcpyW(p->val, DASH);
-        p = prow(r, &n, L"CURRENT", L"A", th->text, 0);                         fmt_f(p->val, L"%.1f", VALID(s->rail_a) ? s->rail_a : s->g_amps);
-        p = prow(r, &n, L"PATH R", L"m\x3A9", vc, 0);                           fmt_f(p->val, L"%.1f", s->g_res);
+        p = prow(&l, PR_CURRENT, 1, L"CURRENT", L"A", th->text);                      fmt_f(p->val, L"%.1f", VALID(s->rail_a) ? s->rail_a : s->g_amps);
+        p = prow(&l, PR_PATHR, 1, L"PATH R", L"m\x3A9", vc);                          fmt_f(p->val, L"%.1f", s->g_res);
     } else {
-        p = prow(r, &n, L"CONNECTOR", L"W", vc, 0);                             fmt_f(p->val, L"%.0f", s->g_conn_w);
-        p = prow(r, &n, L"EST. CURRENT", L"A", th->text, 0);
+        p = prow(&l, PR_RAIL, 1, L"CONNECTOR", L"W", vc);                             fmt_f(p->val, L"%.0f", s->g_conn_w);
+        p = prow(&l, PR_CURRENT, 1, L"EST. CURRENT", L"A", th->text);
         if (VALID(s->g_conn_w)) _snwprintf(p->val, 32, L"%.1f", s->g_conn_w / 12.0f); else lstrcpyW(p->val, DASH);
-        p = prow(r, &n, L"RAIL VOLTS", L"", th->dim, 0);                        lstrcpyW(p->val, L"N/A"); p->word = 1;
+        p = prow(&l, PR_RAIL, 1, L"RAIL VOLTS", L"", th->dim);                        lstrcpyW(p->val, L"N/A"); p->word = 1;
     }
 
-    p = prow(r, &n, L"LOAD", L"%", th->text, 1);                                fmt_f(p->val, L"%.0f", s->util);
-    p = prow(r, &n, L"VRAM", L"GB", th->text, 0);
+    p = prow(&l, PR_LOAD, 2, L"LOAD", L"%", th->text);                                fmt_f(p->val, L"%.0f", s->util);
+    p = prow(&l, PR_VRAM, 2, L"VRAM", L"GB", th->text);
     if (VALID(s->vram_used) && VALID(s->vram_total)) _snwprintf(p->val, 32, L"%.1f / %.0f", s->vram_used, s->vram_total); else fmt_f(p->val, L"%.1f", s->vram_used);
-    p = prow(r, &n, L"FAN", L"RPM", th->text, 0);
+    p = prow(&l, PR_FAN, 2, L"FAN", L"RPM", th->text);
     if (VALID(s->fan_rpm) && VALID(s->fan_pct)) _snwprintf(p->val, 32, L"%.0f%%  %.0f", s->fan_pct, s->fan_rpm); else fmt_f(p->val, L"%.0f", s->fan_rpm);
-    p = prow(r, &n, L"CLOCK", L"MHz", th->text, 0);                             fmt_f(p->val, L"%.0f", s->clock_mhz);
-    p = prow(r, &n, L"VCORE", L"mV", th->text, 0);                              fmt_f(p->val, L"%.0f", s->vcore_mv);
-    p = prow(r, &n, L"POWER LIMIT", L"W", th->text, 0);                         fmt_f(p->val, L"%.0f", s->limit_w);
+    p = prow(&l, PR_CLOCK, 2, L"CLOCK", L"MHz", th->text);                            fmt_f(p->val, L"%.0f", s->clock_mhz);
+    p = prow(&l, PR_VCORE, 2, L"VCORE", L"mV", th->text);                             fmt_f(p->val, L"%.0f", s->vcore_mv);
+    p = prow(&l, PR_LIMIT, 2, L"POWER LIMIT", L"W", th->text);                        fmt_f(p->val, L"%.0f", s->limit_w);
 
     if (c->show_fps && s->fps_ok) {
-        p = prow(r, &n, L"FPS", L"", th->text, 1);                              fmt_f(p->val, L"%.0f", s->fps);
-        p = prow(r, &n, L"1% LOW", L"", th->text, 0);                           fmt_f(p->val, L"%.0f", s->fps_low);
+        p = prow(&l, PR_FPS, 3, L"FPS", L"", th->text);                               fmt_f(p->val, L"%.0f", s->fps);
+        p = prow(&l, PR_LOW, 3, L"1% LOW", L"", th->text);                            fmt_f(p->val, L"%.0f", s->fps_low);
     } else if (c->show_fps) {
-        p = prow(r, &n, L"FPS", L"", th->dim, 1);                               lstrcpyW(p->val, s->elevated ? L"NO FRAMES" : L"NEEDS ADMIN"); p->word = 1;
+        p = prow(&l, PR_FPS, 3, L"FPS", L"", th->dim);                                lstrcpyW(p->val, s->elevated ? L"NO FRAMES" : L"NEEDS ADMIN"); p->word = 1;
     }
 
-    p = prow(r, &n, L"CABLE GUARD", L"", state_color(th, s), 1);                lstrcpynW(p->val, state_text(s), 32); p->word = 1;
-    p = prow(r, &n, L"PROTECTION", L"", prot_color(th, s), 0);                  p->word = 1;
+    p = prow(&l, PR_GUARD, 4, L"CABLE GUARD", L"", state_color(th, s));               lstrcpynW(p->val, state_text(s), 32); p->word = 1;
+    p = prow(&l, PR_PROT, 4, L"PROTECTION", L"", prot_color(th, s));                  p->word = 1;
     lstrcpyW(p->val, s->prot == PROT_ON ? L"ENABLED" : s->prot == PROT_ALARM_ONLY ? L"ALARM ONLY" : s->prot == PROT_UNVERIFIED ? L"NOT VERIFIED" : L"OFF");
-    if (s->prot == PROT_ON) { p = prow(r, &n, L"IF UNSAFE", L"", th->text2, 0); p->word = 1; lstrcpynW(p->val, acts[s->g_action < 0 || s->g_action >= ACT_COUNT ? 0 : s->g_action], 32); }
-    return n;
+    if (s->prot == PROT_ON) { p = prow(&l, PR_ACTION, 4, L"IF UNSAFE", L"", th->text2); p->word = 1; lstrcpynW(p->val, acts[s->g_action < 0 || s->g_action >= ACT_COUNT ? 0 : s->g_action], 32); }
+    return l.n;
 }
 static int plain_h(const PlainRow* r, int n) {
     int h = 26 + 11;                                         // name line above, breathing room below
     for (int i = 0; i < n; i++) h += PLAIN_ROW + (r[i].gap ? PLAIN_GAP : 0);
     return h;
+}
+void render_plain_gear(float scale, int* x, int* y, int* w, int* h) {
+    *x = (int)floorf((PLAIN_GEAR_CX - PLAIN_GEAR_HIT) * scale); *y = (int)floorf((PLAIN_GEAR_CY - PLAIN_GEAR_HIT) * scale);
+    *w = *h = (int)ceilf(PLAIN_GEAR_HIT * 2 * scale);
+}
+// A small cog: eight teeth round a ring. hot: the mouse is over it.
+static void cog(RC* rc, float cx, float cy, float r, ARGB col, int hot) {
+    const Theme* th = rc->th; void* p = NULL;
+    if (hot) fill_rr(rc, cx - r - S(3.5f), cy - r - S(3.5f), (r + S(3.5f)) * 2, (r + S(3.5f)) * 2, S(4), alpha(th->text, (th->flags & TF_NOBG) ? 0.30f : 0.16f));
+    if (GdipCreatePath(0, &p) != 0 || !p) return;            // alternate fill, so the circle added last becomes the hole
+    PointF pt[32]; int n = 0; float ri = r * 0.76f, rh = r * 0.36f;
+    for (int k = 0; k < 8; k++) {
+        float a = k * 0.78539816f, tip = 0.19f, root = 0.27f;                // a tooth is narrower at its tip than at its root
+        pt[n].X = cx + ri * cosf(a - root); pt[n++].Y = cy + ri * sinf(a - root);
+        pt[n].X = cx + r * cosf(a - tip);   pt[n++].Y = cy + r * sinf(a - tip);
+        pt[n].X = cx + r * cosf(a + tip);   pt[n++].Y = cy + r * sinf(a + tip);
+        pt[n].X = cx + ri * cosf(a + root); pt[n++].Y = cy + ri * sinf(a + root);
+    }
+    GdipAddPathLine2(p, pt, n); GdipClosePathFigure(p);
+    GdipAddPathArc(p, cx - rh, cy - rh, rh * 2, rh * 2, 0, 360); GdipClosePathFigure(p);
+    if (th->flags & TF_OUTLINE) {                            // no backdrop: the same dark halo the text gets
+        void* pen = NULL;
+        GdipCreatePen1(0xB0000000, S(2.2f), 2, &pen); GdipSetPenLineJoin(pen, 2);
+        GdipDrawPath(rc->g, pen, p); GdipDeletePen(pen);
+    }
+    GdipFillPath(rc->g, solid(rc, col), p);
+    GdipDeletePath(p);
 }
 static void draw_plain(RC* rc, const Config* c, const Snapshot* s, ARGB edge) {
     const Theme* th = rc->th; PlainRow r[PLAIN_MAX]; wchar_t nm[40];
@@ -836,6 +887,7 @@ static void draw_plain(RC* rc, const Config* c, const Snapshot* s, ARGB edge) {
     short_name(s, nm, 40);
     float y = S(22);
     label(rc, nm, L, y, 0);
+    cog(rc, S(PLAIN_GEAR_CX), S(PLAIN_GEAR_CY), S(6.2f), c->gear_hot ? th->text : th->dim, c->gear_hot);   // opens this mode's own options
     for (int i = 0; i < n; i++) {
         y += S(PLAIN_ROW) + (r[i].gap ? S(PLAIN_GAP) : 0);
         float lw = label(rc, r[i].lab, L, y - S(0.5f), 0), x = R;
@@ -1100,6 +1152,7 @@ void render_settings(void* bits, int w, int h, const Config* c, const Snapshot* 
     // ---- overlay ----
     y += S(96);
     label(rc, L"OVERLAY", L, y + S(27), 0);
+    button(rc, ui, SX_MOVE, R - S(276), y + S(11), S(138), S(24), c->locked ? L"Move the overlay" : L"Drag it, then let go", !c->locked, th->accent);
     button(rc, ui, SX_SHOW, R - S(132), y + S(11), S(132), S(24), c->visible ? L"Overlay is open" : L"Overlay is closed", c->visible, th->accent);
     text(rc, L"Open / close shortcut", L, y + S(62), S(10.5f), 0, 0, th->text, 0, 0);
     {
@@ -1147,6 +1200,115 @@ void render_settings(void* bits, int w, int h, const Config* c, const Snapshot* 
         text(rc, b, L, y + S(25), S(8.6f), 0, 0, th->dim, 0, 0);
     }
     text(rc, APP_CREDIT, R, y + S(25), S(8.2f), 0, 1, th->text2, 2, S(2.0f));
+
+    rc_end(rc);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp);
+}
+
+// ------------------------------------------------- Plain options panel -----
+// Opened from the cog inside the Plain overlay: which readings it shows, and its size. Plain mode only.
+static ARGB ink_on(ARGB bg) {                                    // dark or white, whichever reads on that colour
+    float lum = (0.299f * ((bg >> 16) & 255) + 0.587f * ((bg >> 8) & 255) + 0.114f * (bg & 255)) / 255.0f;
+    return lum > 0.58f ? 0xFF0B0D10 : 0xFFFFFFFF;
+}
+// id 0: shown ticked and cannot be changed
+static void checkbox(RC* rc, SettingsUI* ui, int id, float x, float y, float w, const wchar_t* lab, int on, const wchar_t* tail) {
+    const Theme* th = rc->th; int hov = id && ui->hover == id;
+    float bs = S(13), bx = x + S(5), by = y + (S(21) - bs) / 2;
+    if (hov) fill_rr(rc, x, y + S(1), w, S(19), S(5), alpha(th->text, 0.07f));
+    if (on) {
+        ARGB fill = id ? th->accent : mix(th->bg1 | 0xFF000000, th->accent, 0.45f);
+        fill_rr(rc, bx, by, bs, bs, S(3.5f), fill);
+        PointF v[3] = { { bx + S(3.1f), by + S(6.8f) }, { bx + S(5.6f), by + S(9.3f) }, { bx + S(10.0f), by + S(4.1f) } };
+        void* pen = NULL;
+        GdipCreatePen1(ink_on(fill), S(1.7f), 2, &pen);
+        GdipSetPenStartCap(pen, 2); GdipSetPenEndCap(pen, 2); GdipSetPenLineJoin(pen, 2);
+        GdipDrawLines(rc->g, pen, v, 3); GdipDeletePen(pen);
+    } else stroke_rr(rc, bx + 0.5f, by + 0.5f, bs - 1, bs - 1, S(3.5f), alpha(th->text, hov ? 0.60f : 0.36f), 1);
+    float tw = text(rc, lab, bx + bs + S(8), y + S(14.3f), S(10.0f), 0, 0, on ? th->text : th->dim, 0, 0);
+    if (tail) text(rc, tail, bx + bs + S(8) + tw + S(6), y + S(14.3f), S(8.4f), 0, 0, th->dim, 0, 0);
+    if (id) hit(ui, id, x, y, w, S(21));
+}
+
+void render_plain_options(void* bits, int w, int h, const Config* c, const Snapshot* s, SettingsUI* ui, float scale) {
+    void* bmp = NULL; void* g = NULL;
+    ui->nhits = 0;
+    if (GdipCreateBitmapFromScan0(w, h, w * 4, PF_32PARGB, (BYTE*)bits, &bmp) != 0) return;
+    if (GdipGetImageGraphicsContext(bmp, &g) != 0) { GdipDisposeImage(bmp); return; }
+    const Theme* th = &THEMES[c->theme < 0 || c->theme >= THEME_N ? 0 : c->theme];
+    if (th->flags & TF_NOBG) th = &THEMES[0];                    // Ghost has no backdrop of its own
+    RC rcx; RC* rc = &rcx;
+    s_red = (float)c->red_c; s_gmax = (float)c->gauge_max_c;
+    rc_begin(rc, g, th, scale, 0);
+    {   RectF r = { 0, -1, (float)w, (float)h + 2 }; void* lg = NULL;
+        GdipGraphicsClear(g, th->bg1 | 0xFF000000);
+        GdipCreateLineBrushFromRect(&r, th->bg0 | 0xFF000000, th->bg1 | 0xFF000000, 1, 3, &lg);
+        GdipFillRectangle(g, lg, 0, 0, (float)w, (float)h);
+        GdipDeleteBrush(lg);
+    }
+    wchar_t b[64];
+    float W = S(PLAINOPT_W), L = S(20), R = W - S(20), CW = R - L;
+    ARGB rule = alpha(th->dim, 0.26f);
+
+    // ---- header ----
+    cog(rc, L + S(10), S(31), S(10), th->accent, 0);
+    text(rc, L"PLAIN OVERLAY", L + S(29), S(37), S(17), 1, 1, th->text, 0, S(1.4f));
+    fit(rc, L"Tick the readings it shows. Changes appear at once.", L, S(59), CW, S(9.6f), 0, th->text2, 0);
+    line(rc, L, S(72.5f), R, S(72.5f), rule, 1);
+
+    // ---- readings ----
+    float y = S(72);
+    label(rc, L"READINGS", L, y + S(25), 0);
+    button(rc, ui, PX_ALL, R - S(84), y + S(10), S(84), S(22), L"Show all", 0, th->accent);
+    {
+        static const signed char left[]  = { -1, PR_CORE, PR_MEMORY, PR_PEAK, PR_POWER, PR_RAIL, PR_SLOT, PR_DROP, PR_CURRENT, PR_PATHR };
+        static const signed char right[] = { PR_LOAD, PR_VRAM, PR_FAN, PR_CLOCK, PR_VCORE, PR_LIMIT, PR_FPS, PR_LOW, PR_GUARD, PR_PROT, PR_ACTION };
+        float colw = CW / 2, gy = y + S(40);
+        for (int i = 0; i < (int)sizeof left; i++) {
+            int id = left[i];
+            if (id < 0) checkbox(rc, ui, 0, L - S(5), gy + i * S(21), colw, VALID(s->hotspot) || !VALID(s->core) ? L"Hotspot" : L"GPU core", 1, L"always shown");
+            else checkbox(rc, ui, PX_ROW + id, L - S(5), gy + i * S(21), colw, PLAIN_ROWS[id].name, !(c->plain_hide >> id & 1), NULL);
+        }
+        for (int i = 0; i < (int)sizeof right; i++) {
+            int id = right[i], on = !(c->plain_hide >> id & 1);
+            if ((id == PR_FPS || id == PR_LOW) && !c->show_fps) on = 0;        // FPS is switched off for every mode
+            checkbox(rc, ui, PX_ROW + id, L + colw + S(3), gy + i * S(21), colw - S(3), PLAIN_ROWS[id].name, on, NULL);
+        }
+    }
+    fit(rc, L"Cable guard and Protection return by themselves if protection is not fully on.", L, y + S(286), CW, S(8.8f), 0, th->dim, 0);
+    line(rc, L, y + S(298.5f), R, y + S(298.5f), rule, 1);
+
+    // ---- size ----
+    y += S(298);
+    label(rc, L"SIZE", L, y + S(25), 0);
+    _snwprintf(b, 64, L"%d%%", c->plain_scale_pct);
+    text(rc, b, R, y + S(26), S(13.5f), 1, 0, th->text, 2, 0);
+    {
+        float by = y + S(36), tx = L + S(38), tw = CW - S(76), cy = by + S(12);
+        float f = (c->plain_scale_pct - PLAIN_SCALE_MIN) / (float)(PLAIN_SCALE_MAX - PLAIN_SCALE_MIN);
+        float m = tx + tw * (100 - PLAIN_SCALE_MIN) / (float)(PLAIN_SCALE_MAX - PLAIN_SCALE_MIN);
+        if (f < 0) f = 0; if (f > 1) f = 1;
+        button(rc, ui, PX_SIZE_DOWN, L, by, S(26), S(24), L"\x2212", 0, th->accent);
+        button(rc, ui, PX_SIZE_UP, R - S(26), by, S(26), S(24), L"+", 0, th->accent);
+        line(rc, m, cy - S(8), m, cy - S(4), alpha(th->text, 0.40f), 1);              // where 100 % is
+        fill_rr(rc, tx, cy - S(2), tw, S(4), S(2), alpha(th->text, 0.16f));
+        if (tw * f >= S(4)) fill_rr(rc, tx, cy - S(2), tw * f, S(4), S(2), th->accent);
+        float kr = ui->hover == PX_SLIDER ? S(7.5f) : S(6.5f), kx = tx + tw * f;
+        GdipFillEllipse(rc->g, solid(rc, th->bg1 | 0xFF000000), kx - kr - S(1.5f), cy - kr - S(1.5f), (kr + S(1.5f)) * 2, (kr + S(1.5f)) * 2);
+        GdipFillEllipse(rc->g, solid(rc, th->accent), kx - kr, cy - kr, kr * 2, kr * 2);
+        ui->slider_x = tx; ui->slider_w = tw;
+        hit(ui, PX_SLIDER, tx - S(9), cy - S(12), tw + S(18), S(24));
+    }
+    line(rc, L, y + S(74.5f), R, y + S(74.5f), rule, 1);
+
+    // ---- place it, and the way to everything else ----
+    y += S(74);
+    {
+        float bw = (CW - S(6)) / 2;
+        button(rc, ui, PX_MOVE, L, y + S(13), bw, S(28), c->locked ? L"Move the overlay" : L"Drag it, then let go", !c->locked, th->accent);
+        button(rc, ui, PX_SETTINGS, L + bw + S(6), y + S(13), bw, S(28), L"All settings\x2026", 0, th->accent);
+    }
 
     rc_end(rc);
     GdipDeleteGraphics(g);

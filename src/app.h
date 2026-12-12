@@ -23,7 +23,7 @@
 #include <wchar.h>
 
 #define APP_NAME    L"Hotspot Overlay"
-#define APP_VERSION L"1.2"
+#define APP_VERSION L"1.3"
 #define APP_CREDIT  L"BY VERSACE WATERFALL"
 #define HIST_N      120
 
@@ -35,6 +35,12 @@ enum { PIO_UNUSED = 0, PIO_NO_DRIVER, PIO_NEED_ADMIN, PIO_NO_MODULE, PIO_LOAD_FA
 enum { MODE_MICRO = 0, MODE_COMPACT, MODE_STANDARD, MODE_DETAILED, MODE_PLAIN, MODE_COUNT };   // Plain: every reading as text
 enum { ACT_ALARM = 0, ACT_KILL, ACT_KILL_SLEEP, ACT_KILL_SHUTDOWN, ACT_COUNT };
 enum { POS_TL = 0, POS_TR, POS_BL, POS_BR, POS_TC, POS_CUSTOM, POS_COUNT };
+// Plain mode: the readings its owner may switch off (bit numbers in Config.plain_hide). The hotspot is not
+// among them: it is the reading this overlay exists for, so it is always shown.
+enum { PR_CORE = 0, PR_MEMORY, PR_PEAK, PR_POWER, PR_RAIL, PR_SLOT, PR_DROP, PR_CURRENT, PR_PATHR,
+       PR_LOAD, PR_VRAM, PR_FAN, PR_CLOCK, PR_VCORE, PR_LIMIT, PR_FPS, PR_LOW, PR_GUARD, PR_PROT, PR_ACTION, PR_COUNT };
+#define PLAIN_SCALE_MIN 50
+#define PLAIN_SCALE_MAX 250
 // Kill-switch status as verified live by the UI thread (see protection_state in main.c)
 enum { PROT_OFF = 0, PROT_ALARM_ONLY, PROT_UNVERIFIED, PROT_ON };
 
@@ -150,8 +156,12 @@ enum { HK_TOGGLE = 0, HK_MODE, HK_THEME, HK_POS, HK_PANIC, HK_RESET, HK_COUNT };
 
 typedef struct Config {
     int   mode, theme, corner, monitor, x, y, margin;
+    int   anchor_r, anchor_b;       // a dragged position: x / y are the overlay's right / bottom edge, so it grows away from the screen edge it sits by
     int   scale_pct, opacity_pct, interval_ms;
+    int   plain_scale_pct;          // Plain mode has a size of its own ...
+    unsigned plain_hide;            // ... and a list of readings switched off (PR_* bits)
     int   visible, show_fps, fahrenheit, locked;
+    int   gear_hot;                 // not saved: the mouse is over the Plain options button
     int   red_c, gauge_max_c;       // hotspot red zone starts here; gauge is full here
     int   first_run, tip_hidden;    // onboarding state
     int   guard_sound, guard_throttle;
@@ -175,6 +185,8 @@ int  render_theme_count(void);
 const wchar_t* render_theme_name(int i);
 const wchar_t* render_mode_name(int i);
 void render_measure(const Config* c, const Snapshot* s, float scale, int* w, int* h);
+void render_plain_gear(float scale, int* x, int* y, int* w, int* h);   // the options button inside the Plain card, in pixels from its top-left corner
+const wchar_t* render_plain_row_key(int row);                          // PR_* -> the word used in hotspot.ini
 void render_draw(void* bits, int w, int h, const Config* c, const Snapshot* s, float scale, int blink);
 int  render_save_png(const wchar_t* path, void* bits, int w, int h);
 HICON render_tray_icon(const Config* c, const Snapshot* s);
@@ -182,14 +194,20 @@ HICON render_tray_icon(const Config* c, const Snapshot* s);
 // settings window (drawn by render.c, driven by main.c)
 #define SETTINGS_W 480
 #define SETTINGS_H 738
-enum { SX_NONE = 0, SX_AUTOSTART, SX_HOTKEY, SX_GUARD, SX_TEST, SX_TARGETS, SX_SHOW, SX_DRIVER, SX_DESKTOP,
-       SX_ACT = 20, SX_MODE = 30, SX_THEME = 40 };
+enum { SX_NONE = 0, SX_AUTOSTART, SX_HOTKEY, SX_GUARD, SX_TEST, SX_TARGETS, SX_SHOW, SX_DRIVER, SX_DESKTOP, SX_MOVE,
+       SX_ACT = 20, SX_MODE = 30, SX_THEME = 40,
+       PX_SIZE_DOWN = 60, PX_SIZE_UP, PX_SLIDER, PX_MOVE, PX_ALL, PX_SETTINGS, PX_ROW = 100 };   // PX_*: the Plain options panel
 typedef struct HitRect { int id; float x, y, w, h; } HitRect;
 typedef struct SettingsUI {
     int hover, recording, autostart, driver_missing, counters_ok, note_ok;
     wchar_t hotkey[64], note[96];
     HitRect hits[40]; int nhits;    // filled in by render_settings
+    float slider_x, slider_w;       // Plain options: where the size slider's track runs (pixels)
 } SettingsUI;
+// Plain options panel: opened from the small button inside the Plain overlay
+#define PLAINOPT_W 372
+#define PLAINOPT_H 500
+void render_plain_options(void* bits, int w, int h, const Config* c, const Snapshot* s, SettingsUI* ui, float scale);
 int  render_save_ico(const wchar_t* path);    // writes the app icon as an .ico file
 HICON render_app_icon(int size);
 void render_settings(void* bits, int w, int h, const Config* c, const Snapshot* s, SettingsUI* ui, float scale);

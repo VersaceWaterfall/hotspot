@@ -10,6 +10,7 @@ void config_defaults(Config* c) {
     ZeroMemory(c, sizeof *c);
     c->mode = MODE_STANDARD; c->theme = 0; c->corner = POS_TR; c->monitor = 0; c->margin = 18;
     c->scale_pct = 100; c->opacity_pct = 100; c->interval_ms = 1000;
+    c->plain_scale_pct = 100; c->plain_hide = 0;
     c->visible = 1; c->show_fps = 1; c->fahrenheit = 0; c->locked = 1;
     c->guard_sound = 1; c->guard_throttle = 0; c->elevate = 1; c->gpu = 0;
     c->red_c = 80; c->gauge_max_c = 85;
@@ -69,10 +70,24 @@ void config_load(Config* c, const wchar_t* path) {
     c->monitor     = clampi(geti(path, L"Overlay", L"Monitor", c->monitor), 0, 15);
     c->x           = geti(path, L"Overlay", L"X", 0);
     c->y           = geti(path, L"Overlay", L"Y", 0);
+    c->anchor_r    = geti(path, L"Overlay", L"AnchorRight", 0) != 0;      // X is the right edge / Y the bottom edge of a dragged overlay
+    c->anchor_b    = geti(path, L"Overlay", L"AnchorBottom", 0) != 0;
     c->margin      = clampi(geti(path, L"Overlay", L"Margin", c->margin), 0, 400);
     c->scale_pct   = clampi(geti(path, L"Overlay", L"ScalePercent", c->scale_pct), 50, 300);
     c->opacity_pct = clampi(geti(path, L"Overlay", L"OpacityPercent", c->opacity_pct), 20, 100);
     c->interval_ms = clampi(geti(path, L"Overlay", L"RefreshMs", c->interval_ms), 250, 10000);
+    // Plain mode: its own size (a copy from before 1.3 keeps the size it had) and the readings switched off, by name
+    c->plain_scale_pct = clampi(geti(path, L"Plain", L"ScalePercent", c->scale_pct), PLAIN_SCALE_MIN, PLAIN_SCALE_MAX);
+    {   wchar_t b[256], tok[24]; int n = 0;
+        GetPrivateProfileStringW(L"Plain", L"Hide", L"", b, 256, path);
+        for (const wchar_t* p = b;; p++) {
+            if (*p == L',' || *p == L' ' || *p == L';' || *p == 0) {
+                tok[n] = 0; n = 0;
+                for (int i = 0; tok[0] && i < PR_COUNT; i++) if (!lstrcmpiW(tok, render_plain_row_key(i))) c->plain_hide |= 1u << i;
+                if (!*p) break;
+            } else if (n < 23) tok[n++] = *p;
+        }
+    }
     c->visible     = geti(path, L"Overlay", L"Visible", 1) != 0;
     c->show_fps    = geti(path, L"Overlay", L"ShowFps", 1) != 0;
     c->fps_engine  = clampi(geti(path, L"Overlay", L"FpsEngine", FPS_AUTO), 0, FPS_ENGINE_COUNT - 1);   // 0 auto, 1 PresentMon, 2 built-in
@@ -104,6 +119,13 @@ void config_load(Config* c, const wchar_t* path) {
     g->safe_w       = getf(path, L"Guard", L"SafePowerW", g->safe_w, 30, 600);
     g->load_min_w   = getf(path, L"Guard", L"LoadMinW", g->load_min_w, 20, 600);
     g->idle_w       = getf(path, L"Guard", L"IdleBelowW", g->idle_w, 10, 400);
+    // 1.3 tightened the cut-off ratio from x2.0 to x1.6. Every earlier version wrote its default into the file,
+    // so a saved 2.000 is that old default, not a choice: move it once. Any other saved value is the user's own.
+    if (geti(path, L"Guard", L"LimitsVersion", 1) < 2) {
+        if (fabsf(g->r_trip_ratio - 2.0f) < 0.0005f) g->r_trip_ratio = 1.6f;
+        if (!c->first_run) { setf(path, L"Guard", L"ResistanceTripRatio", g->r_trip_ratio); seti(path, L"Guard", L"LimitsVersion", 2); }
+    }
+    if (g->r_trip_ratio < g->r_warn_ratio) g->r_trip_ratio = g->r_warn_ratio;
     g->r_base_slot  = getf(path, L"Guard", L"PathSlotMilliohm", 0, 0, 200);
     g->r_base_idle  = getf(path, L"Guard", L"PathIdleMilliohm", 0, 0, 200);
     if (g->pw_trip < g->pw_warn) g->pw_trip = g->pw_warn;
@@ -123,6 +145,8 @@ void config_save(const Config* c, const wchar_t* path) {
     seti(path, L"Overlay", L"Monitor", c->monitor);
     seti(path, L"Overlay", L"X", c->x);
     seti(path, L"Overlay", L"Y", c->y);
+    seti(path, L"Overlay", L"AnchorRight", c->anchor_r);
+    seti(path, L"Overlay", L"AnchorBottom", c->anchor_b);
     seti(path, L"Overlay", L"Margin", c->margin);
     seti(path, L"Overlay", L"ScalePercent", c->scale_pct);
     seti(path, L"Overlay", L"OpacityPercent", c->opacity_pct);
@@ -138,6 +162,11 @@ void config_save(const Config* c, const wchar_t* path) {
     seti(path, L"Overlay", L"RedZoneC", c->red_c);
     seti(path, L"Overlay", L"GaugeMaxC", c->gauge_max_c);
     seti(path, L"Overlay", L"ClosedTipShown", c->tip_hidden);
+    seti(path, L"Plain", L"ScalePercent", c->plain_scale_pct);
+    {   wchar_t b[256]; b[0] = 0;                                  // e.g. Hide=clock,vcore,limit
+        for (int i = 0; i < PR_COUNT; i++) if (c->plain_hide >> i & 1) { if (b[0]) lstrcatW(b, L","); lstrcatW(b, render_plain_row_key(i)); }
+        WritePrivateProfileStringW(L"Plain", L"Hide", b, path);
+    }
 
     const GuardCfg* g = &c->guard;
     seti(path, L"Guard", L"Enabled", g->enabled);
@@ -152,6 +181,7 @@ void config_save(const Config* c, const wchar_t* path) {
     setf(path, L"Guard", L"DropTripV", g->drop_trip);
     setf(path, L"Guard", L"ResistanceWarnRatio", g->r_warn_ratio);
     setf(path, L"Guard", L"ResistanceTripRatio", g->r_trip_ratio);
+    seti(path, L"Guard", L"LimitsVersion", 2);
     setf(path, L"Guard", L"PinWarnA", g->pin_warn);
     setf(path, L"Guard", L"PinTripA", g->pin_trip);
     setf(path, L"Guard", L"SafePowerW", g->safe_w);

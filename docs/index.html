@@ -117,6 +117,12 @@ td.t { color: var(--hot); white-space: nowrap; }
 .modes .col { display: flex; flex-direction: column; gap: 34px; }
 .modes .pair { display: flex; flex-wrap: wrap; gap: 34px 24px; align-items: flex-start; }
 .pair { display: flex; gap: 28px; flex-wrap: wrap; align-items: flex-start; }
+.tune { display: grid; grid-template-columns: 200px 372px minmax(0, 1fr); gap: 36px; align-items: start; }
+.tune ul.plain { max-width: 44ch; padding-top: 30px; }
+@media (max-width: 1080px) {
+  .tune { grid-template-columns: 200px minmax(0, 372px); }
+  .tune ul.plain { grid-column: 1 / -1; padding-top: 0; max-width: 62ch; }
+}
 
 /* themes */
 .themes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 22px; }
@@ -160,6 +166,7 @@ footer .by { font-family: var(--display); font-weight: 600; letter-spacing: 0.24
   .num:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
   section { padding: 56px 0; }
 }
+@media (max-width: 660px) { .tune { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 460px) {
   body { font-size: 17px; }
   .wrap { padding: 0 16px; }
@@ -233,7 +240,7 @@ footer .by { font-family: var(--display); font-weight: 600; letter-spacing: 0.24
           <tr><td>Power through the connector, 2-second average</td><td class="w">615 W</td><td class="t">660 W for 2 s</td></tr>
           <tr><td>16-pin rail voltage under load</td><td class="w">11.60 V</td><td class="t">11.20 V for 2 s</td></tr>
           <tr><td>Voltage drop compared with the slot's 12V rail</td><td class="w">0.45 V</td><td class="t">0.70 V for 2 s</td></tr>
-          <tr><td>Connector path resistance compared with its learned healthy value</td><td class="w">1.4 times</td><td class="t">2 times for 2.5 s</td></tr>
+          <tr><td>Connector path resistance compared with its learned healthy value</td><td class="w">1.4 times</td><td class="t">1.6 times for 2.5 s</td></tr>
           <tr><td>Current on a single pin, on cards that report it</td><td class="w">9.2 A</td><td class="t">10.5 A</td></tr>
         </tbody>
       </table>
@@ -295,6 +302,22 @@ footer .by { font-family: var(--display); font-weight: 600; letter-spacing: 0.24
         </div>
       </div>
       <div class="mode"><span class="label">Detailed</span><img src="img/detailed.png" width="972" height="1740" style="width:360px" alt="Detailed mode: gauge, history graphs for hotspot, board power and the 16-pin rail, load, VRAM, fan, clock, voltage, power limit, and a 12V connector panel with rail, slot, drop, current and path resistance."><p class="muted">History graphs, FPS with 1 % lows, and the connector panel: rail, slot, drop, current and path resistance.</p></div>
+    </div>
+
+    <div class="head" style="margin-top:72px">
+      <h2>Trim it, size it, put it anywhere</h2>
+      <p class="lede">Plain is the layout you can make your own, and every layout can sit wherever you want it.</p>
+    </div>
+    <div class="tune">
+      <div class="mode"><span class="label">Plain, trimmed</span><img src="img/plain_custom.png" width="600" height="723" style="width:200px" alt="Plain mode with nine readings switched off: hotspot, core, peak, board power, 16-pin rail, current, load, VRAM, fan, FPS, cable guard and protection remain."></div>
+      <div class="mode"><span class="label">Its options</span><img src="img/plain_options.png" width="1116" height="1500" style="width:min(100%, 372px)" alt="The Plain options panel: a tick box for each reading, a size slider at 115 %, a Move the overlay button and a button for all settings."></div>
+      <ul class="plain">
+        <li><b>Pick your readings.</b> The small cog in the corner of the Plain overlay opens this panel. Tick the rows you want. The hotspot always stays.</li>
+        <li><b>Set its size</b> with the slider, from half to two and a half times.</li>
+        <li><b>Hide what you do not need and it stops costing anything:</b> with the FPS rows off, the frame counter is not even started.</li>
+        <li><b>Put it anywhere.</b> Press <b>Move the overlay</b>, drag it to any spot on any screen and let go. This works in every layout. It clings to screen edges, keeps that spot when you change layout, and goes straight back to letting clicks through to your game.</li>
+        <li><b>The guard rows look after themselves.</b> Hide Cable guard and Protection if you like: they come back whenever protection is not fully on.</li>
+      </ul>
     </div>
 
     <div class="head" style="margin-top:72px">
@@ -365,7 +388,7 @@ footer .by { font-family: var(--display); font-weight: 600; letter-spacing: 0.24
         <li>Setup installs Hotspot, adds the sensor driver if it is missing, and offers Start with Windows.</li>
         <li>Hotspot opens its settings on first run and then lives in the system tray.</li>
       </ol>
-      <p class="note">Every release comes with <code>SHA256SUMS.txt</code>. To check your download, run <code>Get-FileHash HotspotSetup-1.2.exe</code> in PowerShell and compare the result with that file.</p>
+      <p class="note">Every release comes with <code>SHA256SUMS.txt</code>. To check your download, run <code>Get-FileHash HotspotSetup-1.3.exe</code> in PowerShell and compare the result with that file.</p>
     </div>
     <div class="stack">
       <span class="label">You need</span>

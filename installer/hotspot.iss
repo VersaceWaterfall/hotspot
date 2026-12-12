@@ -2,7 +2,7 @@
 ; build.ps1 passes AppVersion, Stage (the folder with the files to install) and, when signing is set up, Sign.
 
 #ifndef AppVersion
-  #define AppVersion "1.2"
+  #define AppVersion "1.3"
 #endif
 #ifndef Stage
   #define Stage "build\release\app"

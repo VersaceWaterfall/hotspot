@@ -32,18 +32,22 @@ void guard_defaults(GuardCfg* c) {
     //            two limits need no history, so they sit above that.
     //   ratio    path resistance against the baseline learned on this PC while healthy. Six pins share the
     //            current: with four of them doing the work the path reads about x1.5, with three about x2.0.
+    //            The cut-off sits at x1.6 (it was x2.0 until 1.3): at 600 W four pins already carry 12.5 A
+    //            each against a 9.2 A rating, so waiting for the third pin to go was waiting too long.
     //   pin      each pin is rated 9.2 A (9.5 A is the contact maker's own figure). Only a few cards report pins.
     c->pw_warn = 615.0f;  c->pw_trip = 660.0f;
     c->v_warn = 11.60f;   c->v_trip = 11.20f;
     c->drop_warn = 0.45f; c->drop_trip = 0.70f;
-    c->r_warn_ratio = 1.4f; c->r_trip_ratio = 2.0f;
+    c->r_warn_ratio = 1.4f; c->r_trip_ratio = 1.6f;
     c->pin_warn = 9.2f;   c->pin_trip = 10.5f;
     c->safe_w = 250.0f;   c->load_min_w = 150.0f; c->idle_w = 120.0f;
     c->r_base_slot = 0; c->r_base_idle = 0;
 }
 
 #define R_WARN_MIN_DROP 0.12f       // volts that must really be lost before "resistance rising" may warn ...
-#define R_TRIP_MIN_DROP 0.20f       // ... and before "resistance doubled" may trip
+#define R_TRIP_MIN_DROP 0.20f       // ... and before "resistance over the cut-off ratio" may trip. On a short, low-resistance
+                                    // cable (about 2.7 mOhm) x1.6 reaches 0.20 V near 46 A, which is where four pins sharing
+                                    // the load go past their rating; at lighter loads the same ratio leaves every pin inside it.
 
 static void clear_rail_counters(Guard* g) {
     g->n_vwarn = g->n_vtrip = g->n_dwarn = g->n_dtrip = g->n_rwarn = g->n_rtrip = g->n_pwarn = g->n_ptrip = 0;

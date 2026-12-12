@@ -30,7 +30,7 @@ carrying that power. It also shows the card's true **hotspot** temperature in a 
 | Power through the connector, 2-second average | 615 W | 660 W for 2 s |
 | 16-pin rail voltage under load | 11.60 V | 11.20 V for 2 s |
 | Voltage drop compared with the slot's 12V rail | 0.45 V | 0.70 V for 2 s |
-| Connector path resistance compared with its learned healthy value | 1.4 times | 2 times for 2.5 s |
+| Connector path resistance compared with its learned healthy value | 1.4 times | 1.6 times for 2.5 s |
 | Current on a single pin, on cards that report it | 9.2 A | 10.5 A |
 
 ## What happens when it trips
@@ -56,6 +56,17 @@ The big number is always the hotspot. The gauge runs from 30 to 85 °C and every
 | <img src="docs/img/standard.png" width="238" alt="Standard mode."> | <img src="docs/img/detailed.png" width="324" alt="Detailed mode with history graphs and the 12V connector panel."> | <img src="docs/img/plain.png" width="200" alt="Plain mode: every reading as a row of text."> |
 
 Plain shows every reading as text in one flat box: no gauge, no graphs.
+
+**Make Plain your own.** The small cog in its corner opens a panel where you tick the readings it
+shows and set its size. The hotspot always stays. Hide the FPS rows and the frame counter stops running.
+
+| Plain, trimmed | Its options |
+|---|---|
+| <img src="docs/img/plain_custom.png" width="200" alt="Plain mode with nine readings switched off."> | <img src="docs/img/plain_options.png" width="372" alt="The Plain options panel: a tick box for each reading and a size slider."> |
+
+**Put it anywhere.** Press *Move the overlay* in Settings (or Position in the tray menu), drag the
+overlay to any spot on any screen and let go. It clings to screen edges, keeps that spot in every
+mode, and goes straight back to letting clicks through to your game.
 
 FPS and 1 % lows are measured by Intel's PresentMon, which comes with Hotspot and runs only while the
 overlay is open. If another program has it blocked, Hotspot switches to its own counter.
@@ -92,7 +103,7 @@ Measured on an RTX 5090 with a 16-thread CPU.
 3. Setup installs Hotspot, adds the PawnIO sensor driver if it is missing, and offers Start with Windows.
 
 Every release comes with `SHA256SUMS.txt`. To check your download, run
-`Get-FileHash HotspotSetup-1.2.exe` in PowerShell and compare the result with that file.
+`Get-FileHash HotspotSetup-1.3.exe` in PowerShell and compare the result with that file.
 
 You need a GeForce RTX 50 series card, Windows 10 (1809 or newer) or Windows 11, 64-bit, and an
 administrator account.
@@ -119,7 +130,7 @@ can promise a connector will never fail.
 ## Source
 
 Hotspot is open source under the [MIT License](LICENSE): use it, change it, share it. All of it is here,
-so you can see exactly what runs on your PC and build it yourself: plain C, about 5,100 lines. [BUILDING.md](BUILDING.md) has the build steps, the command line and how
+so you can see exactly what runs on your PC and build it yourself: plain C, about 5,700 lines. [BUILDING.md](BUILDING.md) has the build steps, the command line and how
 each reading is obtained.
 
 ## Credits
