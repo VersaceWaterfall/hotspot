@@ -646,6 +646,17 @@ static int hwi_read(Snapshot* o, float* hot) {
     return 1;
 }
 
+// For --rail-log: HWiNFO's own figures for the same rails (16-pin V, slot V, 16-pin W, slot W, 16-pin A), when it
+// is running with Shared Memory Support on. Never used for guarding while the driver reports the rail itself.
+int sensors_hwinfo_rail(float out[5]) {
+    for (int i = 0; i < 5; i++) out[i] = NA;
+    if (!s_hwi.view) return 0;
+    const HwiHdr* h = (const HwiHdr*)s_hwi.view;
+    out[0] = hwi_val(h, s_hwi.i_rail_v); out[1] = hwi_val(h, s_hwi.i_slot_v);
+    out[2] = hwi_val(h, s_hwi.i_rail_w); out[3] = hwi_val(h, s_hwi.i_slot_w); out[4] = hwi_val(h, s_hwi.i_rail_a);
+    return VALID(out[0]);
+}
+
 // -------------------------------------------------------- GPU-Z bridge ------
 static int gpuz_read(Snapshot* o, float* hot) {
     double t = now_s();

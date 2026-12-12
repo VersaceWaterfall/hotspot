@@ -75,6 +75,9 @@ void config_load(Config* c, const wchar_t* path) {
     c->interval_ms = clampi(geti(path, L"Overlay", L"RefreshMs", c->interval_ms), 250, 10000);
     c->visible     = geti(path, L"Overlay", L"Visible", 1) != 0;
     c->show_fps    = geti(path, L"Overlay", L"ShowFps", 1) != 0;
+    c->fps_engine  = clampi(geti(path, L"Overlay", L"FpsEngine", FPS_AUTO), 0, FPS_ENGINE_COUNT - 1);   // 0 auto, 1 PresentMon, 2 built-in
+    GetPrivateProfileStringW(L"Overlay", L"FpsApp", L"", c->fps_app, 64, path);           // count only this program, e.g. game.exe
+    GetPrivateProfileStringW(L"Overlay", L"FpsIgnore", L"", c->fps_ignore, 256, path);    // never count these, comma separated
     c->fahrenheit  = geti(path, L"Overlay", L"Fahrenheit", 0) != 0;
     c->elevate     = geti(path, L"Overlay", L"RunElevated", 1) != 0;
     c->gpu         = clampi(geti(path, L"Overlay", L"GpuIndex", 0), 0, 15);
@@ -101,8 +104,8 @@ void config_load(Config* c, const wchar_t* path) {
     g->safe_w       = getf(path, L"Guard", L"SafePowerW", g->safe_w, 30, 600);
     g->load_min_w   = getf(path, L"Guard", L"LoadMinW", g->load_min_w, 20, 600);
     g->idle_w       = getf(path, L"Guard", L"IdleBelowW", g->idle_w, 10, 400);
-    g->r_base_slot  = getf(path, L"Guard", L"BaselineSlotMilliohm", 0, 0, 200);
-    g->r_base_idle  = getf(path, L"Guard", L"BaselineIdleMilliohm", 0, 0, 200);
+    g->r_base_slot  = getf(path, L"Guard", L"PathSlotMilliohm", 0, 0, 200);
+    g->r_base_idle  = getf(path, L"Guard", L"PathIdleMilliohm", 0, 0, 200);
     if (g->pw_trip < g->pw_warn) g->pw_trip = g->pw_warn;
     if (g->v_trip > g->v_warn) g->v_trip = g->v_warn;
     GetPrivateProfileStringW(L"Guard", L"NeverClose", L"", c->exclude, 512, path);
@@ -126,6 +129,9 @@ void config_save(const Config* c, const wchar_t* path) {
     seti(path, L"Overlay", L"RefreshMs", c->interval_ms);
     seti(path, L"Overlay", L"Visible", c->visible);
     seti(path, L"Overlay", L"ShowFps", c->show_fps);
+    seti(path, L"Overlay", L"FpsEngine", c->fps_engine);
+    WritePrivateProfileStringW(L"Overlay", L"FpsApp", c->fps_app, path);
+    WritePrivateProfileStringW(L"Overlay", L"FpsIgnore", c->fps_ignore, path);
     seti(path, L"Overlay", L"Fahrenheit", c->fahrenheit);
     seti(path, L"Overlay", L"RunElevated", c->elevate);
     seti(path, L"Overlay", L"GpuIndex", c->gpu);
@@ -151,8 +157,8 @@ void config_save(const Config* c, const wchar_t* path) {
     setf(path, L"Guard", L"SafePowerW", g->safe_w);
     setf(path, L"Guard", L"LoadMinW", g->load_min_w);
     setf(path, L"Guard", L"IdleBelowW", g->idle_w);
-    setf(path, L"Guard", L"BaselineSlotMilliohm", g->r_base_slot);
-    setf(path, L"Guard", L"BaselineIdleMilliohm", g->r_base_idle);
+    setf(path, L"Guard", L"PathSlotMilliohm", g->r_base_slot);     // renamed in 1.2: the estimate changed, so an older baseline is not reused
+    setf(path, L"Guard", L"PathIdleMilliohm", g->r_base_idle);
     WritePrivateProfileStringW(L"Guard", L"NeverClose", c->exclude, path);
 
     for (int i = 0; i < HK_COUNT; i++) {

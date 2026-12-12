@@ -23,7 +23,7 @@
 #include <wchar.h>
 
 #define APP_NAME    L"Hotspot Overlay"
-#define APP_VERSION L"1.1"
+#define APP_VERSION L"1.2"
 #define APP_CREDIT  L"BY VERSACE WATERFALL"
 #define HIST_N      120
 
@@ -32,7 +32,7 @@
 
 enum { SRC_NONE = 0, SRC_NVAPI, SRC_PAWNIO, SRC_HWINFO, SRC_GPUZ, SRC_NVML };
 enum { PIO_UNUSED = 0, PIO_NO_DRIVER, PIO_NEED_ADMIN, PIO_NO_MODULE, PIO_LOAD_FAIL, PIO_EXEC_FAIL, PIO_OK };
-enum { MODE_MICRO = 0, MODE_COMPACT, MODE_STANDARD, MODE_DETAILED, MODE_COUNT };
+enum { MODE_MICRO = 0, MODE_COMPACT, MODE_STANDARD, MODE_DETAILED, MODE_PLAIN, MODE_COUNT };   // Plain: every reading as text
 enum { ACT_ALARM = 0, ACT_KILL, ACT_KILL_SLEEP, ACT_KILL_SHUTDOWN, ACT_COUNT };
 enum { POS_TL = 0, POS_TR, POS_BL, POS_BR, POS_TC, POS_CUSTOM, POS_COUNT };
 // Kill-switch status as verified live by the UI thread (see protection_state in main.c)
@@ -71,7 +71,7 @@ typedef struct Guard {
     uint32_t last_seq;
     double   t_poll; float poll_dt;                     // measured time between fresh rail readings
     int      n_vwarn, n_vtrip, n_dwarn, n_dtrip, n_rwarn, n_rtrip, n_pwarn, n_ptrip;
-    float    idle_d; int idle_n; int idle_kind;
+    float    idle_d, idle_a; int idle_n; int idle_kind;
     float    r_s; int r_init, r_kind;
     float    drop, amps, ref_v, conn_w; int ref_kind;   // 0 none, 1 slot rail, 2 idle baseline
     float    learn_sum; int learn_n, learn_kind;
@@ -104,7 +104,8 @@ typedef struct Snapshot {
     float   rail_v, slot_v, rail_w, slot_w, rail_a, pin_a[6];
     float   util, vram_used, vram_total, fan_rpm, fan_pct, clock_mhz, vcore_mv;
     uint64_t clk_reasons; int clk_ok;
-    float   fps, fps_low, frame_ms; int fps_ok;
+    float   fps, fps_low, frame_ms; int fps_ok, fps_src;   // fps_src: FPSRC_*
+    wchar_t fps_app[32];            // the program whose frames are being counted
     // guard view
     int     g_state, g_blind, g_action, g_enabled, g_dry, g_ref_kind;
     int     prot;                   // PROT_*: filled in on the UI thread right before drawing
@@ -120,6 +121,7 @@ int  sensors_init(int gpu_index);
 void sensors_shutdown(void);
 void sensors_fast(Snapshot* s);     // power + rail + brake: cheap, guard rate
 void sensors_slow(Snapshot* s);     // temps, fans, load, vram, clocks
+int  sensors_hwinfo_rail(float out[5]);     // --rail-log: HWiNFO's own 16-pin V, slot V, 16-pin W, slot W, 16-pin A
 int  sensors_set_power_limit(float watts);
 int  sensors_driver_extract(const wchar_t* path);   // writes the bundled PawnIO installer to a file, unchanged
 int  sensors_driver_verify(void);                    // 1 when the driver installer this build would run is the official one
@@ -127,10 +129,21 @@ int  sensors_driver_install(void);  // installs the bundled PawnIO driver: 1 ok,
 const wchar_t* src_name(int src);
 const wchar_t* pio_text(int status);
 
-// ---- fps (ETW present counting) ---------------------------------------------
-int  fps_start(void);
-void fps_stop(void);
-int  fps_query(float* fps, float* low, float* frame_ms);
+// ---- fps (Intel PresentMon, or the built-in present counter) -----------------
+enum { FPS_AUTO = 0, FPS_PRESENTMON, FPS_BUILTIN, FPS_ENGINE_COUNT };    // the setting: Auto = PresentMon when it is there
+enum { FPSRC_NONE = 0, FPSRC_PRESENTMON, FPSRC_BUILTIN };                // what is running
+typedef struct FpsInfo { float fps, low, frame_ms; DWORD pid; int engine; wchar_t app[32]; } FpsInfo;
+int  fps_start(int engine, const wchar_t* only, const wchar_t* ignore);  // FPSRC_* now running, 0 failed, -1 try again shortly
+void fps_stop(void);                // returns at once; PresentMon winds down on its own thread
+void fps_shutdown(void);            // for process exit: stop and wait until nothing is left running
+void fps_cleanup_stale(void);       // stops ETW sessions a crash left behind
+int  fps_engine(void);              // FPSRC_*
+int  fps_presentmon_ok(void);       // 1 when the official PresentMon.exe is next to hotspot.exe
+int  fps_query(FpsInfo* out);       // 1 when a game's frame rate is known
+int  fps_presentmon_blocked(void);  // PresentMon was dropped: another program's tracing session swallows the present events
+int  fps_watch(DWORD pid, const wchar_t* session, const wchar_t* pm_session);   // --fps-watch: stops them if that copy of Hotspot dies without doing so
+void fps_private_sessions(void);    // --fps-log: session names of its own
+void fps_debug(FILE* f);            // --fps-log --verbose: every swap chain being followed, and the ETW session's health
 
 // ---- config ----------------------------------------------------------------
 enum { HK_TOGGLE = 0, HK_MODE, HK_THEME, HK_POS, HK_PANIC, HK_RESET, HK_COUNT };
@@ -143,6 +156,8 @@ typedef struct Config {
     int   first_run, tip_hidden;    // onboarding state
     int   guard_sound, guard_throttle;
     int   elevate, gpu;
+    int   fps_engine;               // FPS_*
+    wchar_t fps_app[64], fps_ignore[256];   // count only these programs / never these (exe names, comma separated)
     GuardCfg guard;
     wchar_t exclude[512];
     UINT  hk_mod[HK_COUNT], hk_vk[HK_COUNT];

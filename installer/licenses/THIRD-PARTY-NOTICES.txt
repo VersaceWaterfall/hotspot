@@ -1,8 +1,12 @@
 Hotspot - third-party notices
 =============================
 
-Hotspot is by Versace Waterfall. It includes or installs the following
-third-party components.
+Hotspot is by Versace Waterfall and is open source under the MIT License
+(LICENSE.txt in this folder). Source code:
+https://github.com/VersaceWaterfall/hotspot
+
+It includes or installs the following third-party components, which keep
+their own licences.
 
 1. Nvidia.bin (PawnIO sensor module)
    From PawnIO.Modules 0.2.12. Copyright (c) CapFrameX, Blacktempel and the
@@ -22,7 +26,15 @@ third-party components.
    PawnIO is a shared driver that other hardware tools also use, so removing
    Hotspot leaves it installed. Remove it from Windows Settings > Apps.
 
-3. Setup program
+3. Intel PresentMon (PresentMon.exe)
+   The official PresentMon console program by Intel Corporation, version
+   2.6.1, included unmodified and signed by Intel. Hotspot runs it for the
+   FPS counter while the overlay is open, and stops it when the overlay
+   closes. Copyright (C) 2017-2024 Intel Corporation.
+   Licence: MIT. The full licence text is in PresentMon-LICENSE.txt in this
+   folder. Source code: https://github.com/GameTechDev/PresentMon
+
+4. Setup program
    Built with Inno Setup. Copyright (c) 1997-2026 Jordan Russell. Portions
    copyright (c) 2000-2026 Martijn Laan. https://jrsoftware.org
 

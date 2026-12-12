@@ -99,7 +99,7 @@ static const Theme THEMES[] = {
 int render_theme_count(void) { return THEME_N; }
 const wchar_t* render_theme_name(int i) { return THEMES[i < 0 || i >= THEME_N ? 0 : i].name; }
 const wchar_t* render_mode_name(int i) {
-    static const wchar_t* n[] = { L"Basic", L"Compact", L"Standard", L"Detailed" };
+    static const wchar_t* n[] = { L"Basic", L"Compact", L"Standard", L"Detailed", L"Plain" };
     return n[i < 0 || i >= MODE_COUNT ? 0 : i];
 }
 
@@ -208,23 +208,6 @@ static float text_w(RC* rc, const wchar_t* str, float size, int fam, int bold, f
     return w;
 }
 
-static void glyphs(RC* rc, const wchar_t* str, int n, float x, float top, float size, int fam, int bold, ARGB col) {
-    if (rc->th->flags & TF_OUTLINE) {          // no backdrop: dark halo keeps text readable over any scene
-        void* path = NULL; void* pen = NULL;
-        RectF lay = { x, top, 0, 0 };
-        GdipCreatePath(0, &path);
-        GdipAddPathString(path, str, n, rc->fam[fam], bold ? 1 : 0, size, &lay, rc->fmt);
-        GdipCreatePen1(0xB0000000, size < 12 * rc->s ? S(2.2f) : S(3.0f), 2, &pen);
-        GdipSetPenLineJoin(pen, 2);
-        GdipDrawPath(rc->g, pen, path);
-        GdipFillPath(rc->g, solid(rc, col), path);
-        GdipDeletePen(pen); GdipDeletePath(path);
-    } else {
-        RectF lay = { x, top, 0, 0 };
-        GdipDrawString(rc->g, str, n, font(rc, fam, size, bold), &lay, rc->fmt, solid(rc, col));
-    }
-}
-
 // Draws on a baseline. align: 0 left, 1 centre, 2 right. Returns the advance width.
 static float text(RC* rc, const wchar_t* str, float x, float base, float size, int fam, int bold, ARGB col, int align, float track) {
     int n = lstrlenW(str);
@@ -232,14 +215,34 @@ static float text(RC* rc, const wchar_t* str, float x, float base, float size, i
     float w = text_w(rc, str, size, fam, bold, track);
     if (align == 1) x -= w / 2; else if (align == 2) x -= w;
     float top = base - size * rc->ascent[fam][bold ? 1 : 0];
-    if (track == 0) { glyphs(rc, str, n, x, top, size, fam, bold, col); return w; }
     void* f = font(rc, fam, size, bold);
-    RectF lay = { 0, 0, 0, 0 }, box;
+    int outline = (rc->th->flags & TF_OUTLINE) != 0;
+    // No backdrop: the whole run goes into one outline, which gets a dark halo and then the fill, so text stays
+    // readable over any scene. Winding fill (1), not the default alternate fill: Bahnschrift draws digits such as
+    // "4" from strokes that cross, and alternate fill punches a hole wherever two of them overlap. One outline per
+    // run, not per letter, so the halo of one letter never paints over its neighbour.
+    void* path = NULL;
+    if (outline && (GdipCreatePath(1, &path) != 0 || !path)) outline = 0;
+    void* brush = solid(rc, col);
+    RectF zero = { 0, 0, 0, 0 }, box;
     float cx = x;
-    for (int i = 0; i < n; i++) {
-        glyphs(rc, str + i, 1, cx, top, size, fam, bold, col);
-        GdipMeasureString(rc->g, str + i, 1, f, &lay, rc->fmt, &box, NULL, NULL);
-        cx += box.Width + track;
+    for (int i = 0; i < n; i += (track == 0 ? n : 1)) {
+        int len = track == 0 ? n : 1;
+        RectF lay = { cx, top, 0, 0 };
+        if (outline) GdipAddPathString(path, str + i, len, rc->fam[fam], bold ? 1 : 0, size, &lay, rc->fmt);
+        else GdipDrawString(rc->g, str + i, len, f, &lay, rc->fmt, brush);
+        if (track != 0) { GdipMeasureString(rc->g, str + i, 1, f, &zero, rc->fmt, &box, NULL, NULL); cx += box.Width + track; }
+    }
+    if (path) {
+        void* pen = NULL;
+        if (outline) {
+            GdipCreatePen1(0xB0000000, size < 12 * rc->s ? S(2.2f) : S(3.0f), 2, &pen);
+            GdipSetPenLineJoin(pen, 2);
+            GdipDrawPath(rc->g, pen, path);
+            GdipFillPath(rc->g, brush, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
     }
     return w;
 }
@@ -522,15 +525,18 @@ static void prot_bar(RC* rc, float x, float y, float w, float h, const Snapshot*
         fill_rr(rc, x, y, w, h, h / 2, alpha(c, 0.14f));
         stroke_rr(rc, x + 0.5f, y + 0.5f, w - 1, h - 1, h / 2, alpha(c, 0.50f), 1);
     }
-    shield(rc, x + h * 0.62f, y + h / 2, h * 0.62f, c, s->prot == PROT_ON);
-    float fs = S(8.4f);
+    float fs = S(8.4f), as = S(7.4f);
+    float tw = text_w(rc, prot_text(s), fs, 0, 1, S(0.9f));
+    const wchar_t* a = s->prot == PROT_ON ? acts[s->g_action < 0 || s->g_action >= ACT_COUNT ? 0 : s->g_action] : NULL;
+    if (a && h * 1.12f + tw + S(14) + text_w(rc, a, as, 0, 1, S(0.6f)) >= w - S(10)) a = NULL;      // no room for what happens on a trip
+    // With the action on the right the label sits on the left; alone, shield and label are centred so that
+    // half the pill is not left empty.
+    float x0 = a ? x : x + (w - (h * 1.12f + tw + h * 0.38f)) / 2;
+    if (x0 < x) x0 = x;
+    shield(rc, x0 + h * 0.62f, y + h / 2, h * 0.62f, c, s->prot == PROT_ON);
     ARGB tc = (th->flags & TF_NOBG) ? c : mix(c, th->text, 0.40f);
-    float tw = text(rc, prot_text(s), x + h * 1.12f, y + h / 2 + fs * 0.36f, fs, 0, 1, tc, 0, S(0.9f));
-    if (s->prot == PROT_ON) {
-        const wchar_t* a = acts[s->g_action < 0 || s->g_action >= ACT_COUNT ? 0 : s->g_action];
-        float as = S(7.4f), aw = text_w(rc, a, as, 0, 1, S(0.6f));
-        if (h * 1.12f + tw + S(14) + aw < w - S(10)) text(rc, a, x + w - S(11), y + h / 2 + as * 0.36f, as, 0, 1, th->dim, 2, S(0.6f));
-    }
+    text(rc, prot_text(s), x0 + h * 1.12f, y + h / 2 + fs * 0.36f, fs, 0, 1, tc, 0, S(0.9f));
+    if (a) text(rc, a, x + w - S(11), y + h / 2 + as * 0.36f, as, 0, 1, th->dim, 2, S(0.6f));
 }
 
 // label over value, the building block of every grid
@@ -619,9 +625,11 @@ static void draw_standard(RC* rc, const Config* c, const Snapshot* s, ARGB edge)
     y += S(42);
     fmt_f(b, L"%.0f", s->power_w);           cell(rc, x0, y, L"POWER", b, L"W", S(18), th->text);
     if (s->rail_fresh) { fmt_f(b, L"%.2f", s->rail_v); cell(rc, x0 + cw, y, L"16-PIN", b, L"V", S(18), th->text); }
-    else if (c->show_fps && s->fps_ok) { fmt_f(b, L"%.0f", s->fps); cell(rc, x0 + cw, y, L"FPS", b, L"", S(18), th->text); }
     else { fmt_f(b, L"%.1f", s->vram_used); cell(rc, x0 + cw, y, L"VRAM", b, L"GB", S(18), th->text); }
-    fmt_f(b, L"%.0f", s->util);              cell(rc, x0 + cw * 2, y, L"LOAD", b, L"%", S(18), th->text);
+    // While a game is being counted its frame rate takes the load cell (load sits near 100 % in a game anyway).
+    // FPS used to share the 16-pin cell, so it never appeared once the rail reading was there.
+    if (c->show_fps && s->fps_ok) { fmt_f(b, L"%.0f", s->fps); cell(rc, x0 + cw * 2, y, L"FPS", b, L"", S(18), th->text); }
+    else { fmt_f(b, L"%.0f", s->util);       cell(rc, x0 + cw * 2, y, L"LOAD", b, L"%", S(18), th->text); }
 
     prot_bar(rc, S(13), S(291), W - S(26), S(24), s);
 
@@ -753,6 +761,98 @@ static void draw_detailed(RC* rc, const Config* c, const Snapshot* s, ARGB edge)
     text(rc, b, R, y + S(17), S(8.2f), 0, 0, th->dim, 2, 0);
 }
 
+// ---- plain: every reading as a line of text. No gauge, no graphs, no panels, no glow. ----
+#define PLAIN_W 200
+#define PLAIN_ROW 15
+#define PLAIN_GAP 6
+#define PLAIN_MAX 24
+typedef struct { const wchar_t* lab; wchar_t val[32], unit[24]; ARGB col; int gap, word; } PlainRow;
+
+static PlainRow* prow(PlainRow* r, int* n, const wchar_t* lab, const wchar_t* unit, ARGB col, int gap) {
+    PlainRow* p = &r[*n < PLAIN_MAX - 1 ? (*n)++ : PLAIN_MAX - 1];
+    p->lab = lab; p->col = col; p->gap = gap; p->word = 0; p->val[0] = 0; lstrcpynW(p->unit, unit, 24);
+    return p;
+}
+// The same readings Detailed shows, in the same order of importance. Returns the number of rows.
+static int plain_rows(const Config* c, const Snapshot* s, const Theme* th, PlainRow* r) {
+    int n = 0; float t = disp_temp(s); PlainRow* p;
+    static const wchar_t* acts[] = { L"ALARM", L"CLOSE GPU APPS", L"CLOSE + SLEEP", L"CLOSE + SHUT DOWN" };
+    p = prow(r, &n, temp_label(s), L"", num_color(th, t), 0);                   fmt_temp(p->val, t, c, 0);
+    if (VALID(s->hotspot)) { p = prow(r, &n, L"CORE", L"", th->text, 0);        fmt_temp(p->val, s->core, c, 1); }
+    p = prow(r, &n, L"MEMORY", L"", th->text, 0);                               fmt_temp(p->val, s->memjn, c, 0);
+    p = prow(r, &n, L"PEAK", L"", temp_color(th, s->hot_max), 0);               fmt_temp(p->val, s->hot_max, c, 0);
+
+    ARGB vc = s->g_state == GS_OK ? th->text : state_color(th, s);
+    p = prow(r, &n, L"BOARD POWER", L"W", th->text, 1);                         fmt_f(p->val, L"%.0f", s->power_w);
+    if (s->rail_fresh) {
+        p = prow(r, &n, L"16-PIN RAIL", L"V", vc, 0);                           fmt_f(p->val, L"%.2f", s->rail_v);
+        p = prow(r, &n, L"SLOT RAIL", L"V", th->text, 0);                       fmt_f(p->val, L"%.2f", s->slot_v);
+        p = prow(r, &n, L"DROP", L"mV", vc, 0);
+        if (VALID(s->g_drop)) _snwprintf(p->val, 32, L"%.0f", fabsf(s->g_drop) < 0.0005f ? 0.0f : s->g_drop * 1000.0f); else lstrcpyW(p->val, DASH);
+        p = prow(r, &n, L"CURRENT", L"A", th->text, 0);                         fmt_f(p->val, L"%.1f", VALID(s->rail_a) ? s->rail_a : s->g_amps);
+        p = prow(r, &n, L"PATH R", L"m\x3A9", vc, 0);                           fmt_f(p->val, L"%.1f", s->g_res);
+    } else {
+        p = prow(r, &n, L"CONNECTOR", L"W", vc, 0);                             fmt_f(p->val, L"%.0f", s->g_conn_w);
+        p = prow(r, &n, L"EST. CURRENT", L"A", th->text, 0);
+        if (VALID(s->g_conn_w)) _snwprintf(p->val, 32, L"%.1f", s->g_conn_w / 12.0f); else lstrcpyW(p->val, DASH);
+        p = prow(r, &n, L"RAIL VOLTS", L"", th->dim, 0);                        lstrcpyW(p->val, L"N/A"); p->word = 1;
+    }
+
+    p = prow(r, &n, L"LOAD", L"%", th->text, 1);                                fmt_f(p->val, L"%.0f", s->util);
+    p = prow(r, &n, L"VRAM", L"GB", th->text, 0);
+    if (VALID(s->vram_used) && VALID(s->vram_total)) _snwprintf(p->val, 32, L"%.1f / %.0f", s->vram_used, s->vram_total); else fmt_f(p->val, L"%.1f", s->vram_used);
+    p = prow(r, &n, L"FAN", L"RPM", th->text, 0);
+    if (VALID(s->fan_rpm) && VALID(s->fan_pct)) _snwprintf(p->val, 32, L"%.0f%%  %.0f", s->fan_pct, s->fan_rpm); else fmt_f(p->val, L"%.0f", s->fan_rpm);
+    p = prow(r, &n, L"CLOCK", L"MHz", th->text, 0);                             fmt_f(p->val, L"%.0f", s->clock_mhz);
+    p = prow(r, &n, L"VCORE", L"mV", th->text, 0);                              fmt_f(p->val, L"%.0f", s->vcore_mv);
+    p = prow(r, &n, L"POWER LIMIT", L"W", th->text, 0);                         fmt_f(p->val, L"%.0f", s->limit_w);
+
+    if (c->show_fps && s->fps_ok) {
+        p = prow(r, &n, L"FPS", L"", th->text, 1);                              fmt_f(p->val, L"%.0f", s->fps);
+        p = prow(r, &n, L"1% LOW", L"", th->text, 0);                           fmt_f(p->val, L"%.0f", s->fps_low);
+    } else if (c->show_fps) {
+        p = prow(r, &n, L"FPS", L"", th->dim, 1);                               lstrcpyW(p->val, s->elevated ? L"NO FRAMES" : L"NEEDS ADMIN"); p->word = 1;
+    }
+
+    p = prow(r, &n, L"CABLE GUARD", L"", state_color(th, s), 1);                lstrcpynW(p->val, state_text(s), 32); p->word = 1;
+    p = prow(r, &n, L"PROTECTION", L"", prot_color(th, s), 0);                  p->word = 1;
+    lstrcpyW(p->val, s->prot == PROT_ON ? L"ENABLED" : s->prot == PROT_ALARM_ONLY ? L"ALARM ONLY" : s->prot == PROT_UNVERIFIED ? L"NOT VERIFIED" : L"OFF");
+    if (s->prot == PROT_ON) { p = prow(r, &n, L"IF UNSAFE", L"", th->text2, 0); p->word = 1; lstrcpynW(p->val, acts[s->g_action < 0 || s->g_action >= ACT_COUNT ? 0 : s->g_action], 32); }
+    return n;
+}
+static int plain_h(const PlainRow* r, int n) {
+    int h = 26 + 11;                                         // name line above, breathing room below
+    for (int i = 0; i < n; i++) h += PLAIN_ROW + (r[i].gap ? PLAIN_GAP : 0);
+    return h;
+}
+static void draw_plain(RC* rc, const Config* c, const Snapshot* s, ARGB edge) {
+    const Theme* th = rc->th; PlainRow r[PLAIN_MAX]; wchar_t nm[40];
+    int n = plain_rows(c, s, th, r);
+    float W = S(PLAIN_W), H = S(plain_h(r, n)), L = S(13), R = W - S(13);
+    if (!(th->flags & TF_NOBG)) {                            // one flat box: no gradient, sheen or scan lines
+        fill_rr(rc, 0.5f, 0.5f, W - 1, H - 1, S(5), th->bg1);
+        stroke_rr(rc, 0.5f, 0.5f, W - 1, H - 1, S(5), edge, edge == th->border ? 1.0f : S(1.6f));
+    }
+    short_name(s, nm, 40);
+    float y = S(22);
+    label(rc, nm, L, y, 0);
+    for (int i = 0; i < n; i++) {
+        y += S(PLAIN_ROW) + (r[i].gap ? S(PLAIN_GAP) : 0);
+        float lw = label(rc, r[i].lab, L, y - S(0.5f), 0), x = R;
+        if (r[i].unit[0]) x -= text(rc, r[i].unit, x, y - S(0.5f), S(7.8f), 0, 1, th->dim, 2, 0) + S(3);
+        float room = x - L - lw - S(8);                      // a long value shrinks before it can touch its label
+        if (r[i].word) {
+            float size = S(9.0f), tr = S(0.7f);
+            while (size > S(6.5f) && text_w(rc, r[i].val, size, 0, 1, tr) > room) size -= 0.25f;
+            text(rc, r[i].val, x, y - S(0.5f), size, 0, 1, r[i].col, 2, tr);
+        } else {
+            float size = S(12.5f);
+            while (size > S(8) && text_w(rc, r[i].val, size, 1, 0, 0) > room) size -= 0.25f;
+            text(rc, r[i].val, x, y, size, 1, 0, r[i].col, 2, 0);
+        }
+    }
+}
+
 // -------------------------------------------------------------- banner ------
 static int banner_on(const Snapshot* s) { return s->g_enabled && s->g_state != GS_OK; }
 
@@ -788,6 +888,11 @@ static void card_size(const Config* c, const Snapshot* s, int* w, int* h) {
     case MODE_MICRO:    *w = MICRO_W; *h = MICRO_H; break;
     case MODE_COMPACT:  *w = 18 + compact_cells(c, s) * COMPACT_CELL + 24; *h = COMPACT_H; break;
     case MODE_STANDARD: *w = STD_W; *h = STD_H; break;
+    case MODE_PLAIN: {
+        PlainRow r[PLAIN_MAX];
+        *w = PLAIN_W; *h = plain_h(r, plain_rows(c, s, &THEMES[c->theme < 0 || c->theme >= THEME_N ? 0 : c->theme], r));
+        break;
+    }
     default:            *w = DET_W; *h = detail_h(s); break;
     }
 }
@@ -819,6 +924,7 @@ void render_draw(void* bits, int w, int h, const Config* c, const Snapshot* s, f
     case MODE_MICRO:    draw_micro(rc, c, s, edge); break;
     case MODE_COMPACT:  draw_compact(rc, c, s, edge); break;
     case MODE_STANDARD: draw_standard(rc, c, s, edge); break;
+    case MODE_PLAIN:    draw_plain(rc, c, s, edge); break;
     default:            draw_detailed(rc, c, s, edge); break;
     }
     if (!c->locked) {
@@ -1011,7 +1117,7 @@ void render_settings(void* bits, int w, int h, const Config* c, const Snapshot* 
     y += S(34);
     label(rc, L"MODE", L, y + S(114), 0);
     {
-        float bw = (CW - S(18)) / 4;
+        float bw = (CW - S(6) * (MODE_COUNT - 1)) / MODE_COUNT;
         for (int i = 0; i < MODE_COUNT; i++) button(rc, ui, SX_MODE + i, L + i * (bw + S(6)), y + S(121), bw, S(26), render_mode_name(i), c->mode == i, th->accent);
     }
     _snwprintf(b, 96, L"THEME  \x00B7  %ls", THEMES[c->theme < 0 || c->theme >= THEME_N ? 0 : c->theme].name);

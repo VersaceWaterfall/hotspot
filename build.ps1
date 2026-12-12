@@ -6,16 +6,19 @@
 #   .\build.ps1 -Release   the shipping build: lean exe -> build\release\app\ -> build\release\HotspotSetup-<version>.exe
 #                          plus SHA256SUMS.txt to publish next to it. Ships unsigned (signing costs money);
 #                          it is signed only if a signing.json is ever added (see sign.ps1 and BUILDING.md, "Signing").
+#   .\build.ps1 -Dev       a scratch build in build\dev\ plus the test helpers (build\fpstest.exe, build\gpuload.exe).
+#                          It never touches build\hotspot.exe, so a running overlay does not have to be stopped.
 #   .\build.ps1 -Release -TestSign
 #                          the same into build\release-testsign\, signed with a throwaway certificate that
 #                          exists only for that run and that nobody trusts. It proves the signing steps. Never ship it.
 # Why not everything in one exe: with the installer inside AND icon/version resources, Bitdefender's heuristics
 # delete the exe ("Gen:Variant.Lazy"), so the standalone build draws its icon at run time and carries no resources.
-param([switch]$Test, [switch]$Lean, [switch]$Release, [switch]$TestSign)
+param([switch]$Test, [switch]$Lean, [switch]$Release, [switch]$TestSign, [switch]$Dev)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if ($TestSign -and -not $Release) { throw "-TestSign only goes with -Release" }
 if ($Release) { $Lean = $true }
+if ($Dev -and ($Lean -or $Release)) { throw "-Dev is its own build; do not combine it with -Lean or -Release" }
 $zig  = Get-ChildItem "$root\tools\zig" -Directory -Filter 'zig-*' | Sort-Object Name -Descending | Select-Object -First 1
 if (-not $zig) { throw "Zig compiler not found under tools\zig (download the x86_64-windows zip from https://ziglang.org/download/ and extract it there)" }
 $zigExe = Join-Path $zig.FullName 'zig.exe'
@@ -53,7 +56,7 @@ if (-not (Test-Path $module)) {
 # Both are compiled into the exe (#embed in src\sensors.c), so the result is one standalone file.
 #   modules\Nvidia.bin           signed sensor module, PawnIO.Modules (LGPL-2.1-or-later)
 #   third_party\PawnIO_setup.exe official PawnIO installer, unmodified (redistribution of the unmodified installer is allowed)
-foreach ($need in $module, "$root\third_party\PawnIO_setup.exe") { if (-not (Test-Path $need)) { throw "missing $need (see BUILDING.md)" } }
+foreach ($need in $module, "$root\third_party\PawnIO_setup.exe", "$root\third_party\PresentMon.exe") { if (-not (Test-Path $need)) { throw "missing $need (see BUILDING.md)" } }
 $sig = Get-AuthenticodeSignature "$root\third_party\PawnIO_setup.exe"
 if ($sig.Status -ne 'Valid') { throw "third_party\PawnIO_setup.exe is not validly signed ($($sig.Status)); refusing to bundle it" }
 # Pinned to the official 2.2.0 release (github.com/namazso/PawnIO.Setup/releases/tag/2.2.0). Update both lines together.
@@ -67,10 +70,35 @@ $pinBytes = for ($i = 0; $i -lt 64; $i += 2) { '0x' + $setupSha.Substring($i, 2)
   "#define PAWNIO_SETUP_SIZE $((Get-Item "$root\third_party\PawnIO_setup.exe").Length)ULL",
   "static const unsigned char k_pawnio_setup_sha256[32] = { $($pinBytes -join ', ') };") | Set-Content "$gen\pawnio_pin.h" -Encoding ascii
 
+# Intel PresentMon, the FPS engine. The official console program ships beside hotspot.exe, never inside it, and
+# hotspot.exe starts it with administrator rights, so it gets a pin too: only this exact file is ever run.
+# Pinned to the official 2.6.1 release (github.com/GameTechDev/PresentMon/releases/tag/v2.6.1, PresentMon-2.6.1-x64.exe).
+$pmExe = "$root\third_party\PresentMon.exe"
+$pmSha = '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'
+$pmSig = Get-AuthenticodeSignature $pmExe
+if ($pmSig.Status -ne 'Valid' -or $pmSig.SignerCertificate.Subject -notmatch 'CN=Intel Corporation') { throw "third_party\PresentMon.exe is not validly signed by Intel ($($pmSig.Status)); refusing to ship it" }
+if ((Get-FileHash $pmExe -Algorithm SHA256).Hash -ne $pmSha) { throw "third_party\PresentMon.exe is not the pinned PresentMon 2.6.1 console program; refusing to ship it" }
+$pmBytes = for ($i = 0; $i -lt 64; $i += 2) { '0x' + $pmSha.Substring($i, 2) }
+@('// Written by build.ps1. The official PresentMon console program hotspot.exe expects next to itself.',
+  "#define PRESENTMON_SIZE $((Get-Item $pmExe).Length)ULL",
+  "static const unsigned char k_presentmon_sha256[32] = { $($pmBytes -join ', ') };") | Set-Content "$gen\presentmon_pin.h" -Encoding ascii
+
 $src = Get-ChildItem "$root\src\*.c" | ForEach-Object { $_.FullName }
 $flags = @('-target', 'x86_64-windows-gnu', '-O2', '-municode', '-Wl,--subsystem,windows', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=gnu23', "-I$gen")
 $libs  = @('-lgdiplus', '-lgdi32', '-luser32', '-lshell32', '-ladvapi32', '-lole32', '-luuid', '-lbcrypt', '-s')
-if ($Lean) {
+if ($Dev) {
+    New-Item -ItemType Directory -Force "$root\build\dev" | Out-Null
+    $out = "$root\build\dev\hotspot.exe"
+    & $zigExe cc @flags -DHOTSPOT_NO_BUNDLED_SETUP -o $out @src @libs
+    if ($LASTEXITCODE -ne 0) { throw "compile failed" }
+    Copy-Item "$root\third_party\PawnIO_setup.exe" "$root\build\dev\PawnIO_setup.exe" -Force
+    $tflags = @('-target', 'x86_64-windows-gnu', '-O2', '-Wl,--subsystem,windows', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=gnu23')
+    & $zigExe cc @tflags -o "$root\build\fpstest.exe" "$root\test\fpstest.c" -ld3d11 -ldxgi -ld3d9 -lopengl32 -lgdi32 -luser32 -ldxguid -luuid -s
+    if ($LASTEXITCODE -ne 0) { throw "fpstest compile failed" }
+    & $zigExe cc @tflags -o "$root\build\gpuload.exe" "$root\test\gpuload.c" -ld3d11 -ldxgi -lgdi32 -luser32 -ldxguid -luuid -s
+    if ($LASTEXITCODE -ne 0) { throw "gpuload compile failed" }
+    Remove-Item "$root\build\fpstest.pdb", "$root\build\gpuload.pdb" -ErrorAction SilentlyContinue
+} elseif ($Lean) {
     New-Item -ItemType Directory -Force "$root\build\lean" | Out-Null
     $out = "$root\build\lean\hotspot.exe"
     & $zigExe cc @flags -DHOTSPOT_NO_BUNDLED_SETUP -o $out @src "$root\res\hotspot.rc" @libs
@@ -81,6 +109,7 @@ if ($Lean) {
     & $zigExe cc @flags -o $out @src @libs
     if ($LASTEXITCODE -ne 0) { throw "compile failed" }
 }
+Copy-Item $pmExe (Join-Path (Split-Path $out) 'PresentMon.exe') -Force      # the FPS engine sits beside every build
 Remove-Item ($out -replace '\.exe$', '.pdb') -ErrorAction SilentlyContinue
 Write-Host ("built {0} ({1:N0} bytes)" -f $out, (Get-Item $out).Length)
 
@@ -104,7 +133,9 @@ if ($Release) {
     New-Item -ItemType Directory -Force "$app\licenses" | Out-Null
     Copy-Item $out "$app\hotspot.exe"
     Copy-Item "$root\third_party\PawnIO_setup.exe" "$app\PawnIO_setup.exe"
+    Copy-Item $pmExe "$app\PresentMon.exe"
     Copy-Item "$root\installer\licenses\*" "$app\licenses\"
+    Copy-Item "$root\LICENSE" "$app\licenses\LICENSE.txt"          # Hotspot's own licence (MIT)
     $isccArgs = @('--quiet', "--output-dir=$rel", "--define=AppVersion=$ver", "--define=Stage=$app")
     $pfx = $null
     try {

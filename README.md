@@ -19,7 +19,7 @@ Hotspot watches the 16-pin power connector (12V-2x6 / 12VHPWR) on your RTX 50 ca
 second. When the readings turn unsafe, it closes whatever is loading the GPU, so the cable stops
 carrying that power. It also shows the card's true **hotspot** temperature in a tiny overlay.
 
-- One 6 MB setup file. No HWiNFO, no GPU-Z, no runtime.
+- One 7 MB setup file. No HWiNFO, no GPU-Z, no runtime.
 - Nothing is injected into games.
 - The protection runs whenever Hotspot is running, even while the overlay is closed.
 
@@ -30,7 +30,7 @@ carrying that power. It also shows the card's true **hotspot** temperature in a 
 | Power through the connector, 2-second average | 615 W | 660 W for 2 s |
 | 16-pin rail voltage under load | 11.60 V | 11.20 V for 2 s |
 | Voltage drop compared with the slot's 12V rail | 0.45 V | 0.70 V for 2 s |
-| Connector path resistance compared with its learned healthy value | 1.4 times | 2 times |
+| Connector path resistance compared with its learned healthy value | 1.4 times | 2 times for 2.5 s |
 | Current on a single pin, on cards that report it | 9.2 A | 10.5 A |
 
 ## What happens when it trips
@@ -51,9 +51,14 @@ The big number is always the hotspot. The gauge runs from 30 to 85 °C and every
 |---|---|
 | <img src="docs/img/basic.png" width="174" alt="Basic mode: a small pill."> | <img src="docs/img/compact.png" width="420" alt="Compact mode: one strip."> |
 
-| Standard | Detailed |
-|---|---|
-| <img src="docs/img/standard.png" width="238" alt="Standard mode."> | <img src="docs/img/detailed.png" width="324" alt="Detailed mode with history graphs and the 12V connector panel."> |
+| Standard | Detailed | Plain |
+|---|---|---|
+| <img src="docs/img/standard.png" width="238" alt="Standard mode."> | <img src="docs/img/detailed.png" width="324" alt="Detailed mode with history graphs and the 12V connector panel."> | <img src="docs/img/plain.png" width="200" alt="Plain mode: every reading as a row of text."> |
+
+Plain shows every reading as text in one flat box: no gauge, no graphs.
+
+FPS and 1 % lows are measured by Intel's PresentMon, which comes with Hotspot and runs only while the
+overlay is open. If another program has it blocked, Hotspot switches to its own counter.
 
 ### Eight themes
 
@@ -72,6 +77,7 @@ The big number is always the hotspot. The gauge runs from 30 to 85 °C and every
 | CPU with the overlay closed, on the desktop | 0.12 % of one core |
 | CPU with the overlay closed, checking four times a second | 0.32 % of one core |
 | CPU with the overlay open, Standard | about 0.5 % of one core |
+| Extra while FPS is shown (PresentMon) | about 1 % of one core, 9 MB |
 | Private memory with the overlay closed | 2 MB |
 | Opening the overlay from your shortcut | 3 to 6 ms |
 | Launch to ready | about 40 ms |
@@ -86,7 +92,7 @@ Measured on an RTX 5090 with a 16-thread CPU.
 3. Setup installs Hotspot, adds the PawnIO sensor driver if it is missing, and offers Start with Windows.
 
 Every release comes with `SHA256SUMS.txt`. To check your download, run
-`Get-FileHash HotspotSetup-1.1.exe` in PowerShell and compare the result with that file.
+`Get-FileHash HotspotSetup-1.2.exe` in PowerShell and compare the result with that file.
 
 You need a GeForce RTX 50 series card, Windows 10 (1809 or newer) or Windows 11, 64-bit, and an
 administrator account.
@@ -112,17 +118,19 @@ can promise a connector will never fail.
 
 ## Source
 
-All of it is here, so you can see exactly what runs on your PC and build it yourself: plain C, about
-4,300 lines, no dependencies. [BUILDING.md](BUILDING.md) has the build steps, the command line and how
+Hotspot is open source under the [MIT License](LICENSE): use it, change it, share it. All of it is here,
+so you can see exactly what runs on your PC and build it yourself: plain C, about 5,100 lines. [BUILDING.md](BUILDING.md) has the build steps, the command line and how
 each reading is obtained.
 
 ## Credits
 
 Hotspot uses the [PawnIO](https://github.com/namazso/PawnIO) driver by namazso and the Nvidia module
 from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) (LGPL-2.1-or-later, by CapFrameX,
-Blacktempel and contributors). The licence texts are installed with the app.
+Blacktempel and contributors). FPS is measured by [PresentMon](https://github.com/GameTechDev/PresentMon)
+(MIT licence, © Intel Corporation), shipped unmodified. The licence texts are installed with the app.
 
 NVIDIA, GeForce and RTX are trademarks of NVIDIA Corporation. Hotspot is not made or endorsed by NVIDIA.
 The software is provided as is, without warranty of any kind.
 
-© Versace Waterfall. All rights reserved.
+© 2026 Versace Waterfall. Released under the [MIT License](LICENSE). The third-party parts keep their own
+licences: see [THIRD-PARTY-NOTICES](installer/licenses/THIRD-PARTY-NOTICES.txt).

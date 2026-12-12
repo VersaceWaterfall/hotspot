@@ -21,14 +21,29 @@
 
 void guard_defaults(GuardCfg* c) {
     c->enabled = 1; c->action = ACT_KILL_SLEEP; c->dry_run = 0;
-    c->pw_warn = 615.0f;  c->pw_trip = 660.0f;      // 600 W rating; 660 W = its 110 % design margin
-    c->v_warn = 11.60f;   c->v_trip = 11.20f;       // ATX 3.x allows -7 % (11.16 V) at the connector
+    // Where the limits come from (Intel ATX 3.0 / 3.1 design guide, PCI-SIG CEM 5.x):
+    //   power    the 12V-2x6 / 12VHPWR connector is rated 600 W sustained and 55 A; 55 A x 12 V = 660 W.
+    //   voltage  the power supply must hold +12 V between 11.20 V and 12.60 V at the connector (+5 % / -7 %,
+    //            with 11.20 V printed as the minimum); the card itself must tolerate down to 11.04 V (-8 %).
+    //            A healthy RTX 5090 reads about 11.8-11.9 V at full load, so 11.60 V is already unusual, and
+    //            11.20 V means the supply is out of specification at the card.
+    //   drop     volts lost between the slot's 12 V and the 16-pin's 12 V. A short, healthy cable loses about
+    //            0.1 V at 50 A; a long thin one that is still within specification can lose about 0.3 V. These
+    //            two limits need no history, so they sit above that.
+    //   ratio    path resistance against the baseline learned on this PC while healthy. Six pins share the
+    //            current: with four of them doing the work the path reads about x1.5, with three about x2.0.
+    //   pin      each pin is rated 9.2 A (9.5 A is the contact maker's own figure). Only a few cards report pins.
+    c->pw_warn = 615.0f;  c->pw_trip = 660.0f;
+    c->v_warn = 11.60f;   c->v_trip = 11.20f;
     c->drop_warn = 0.45f; c->drop_trip = 0.70f;
     c->r_warn_ratio = 1.4f; c->r_trip_ratio = 2.0f;
-    c->pin_warn = 9.2f;   c->pin_trip = 10.5f;      // 9.5 A per-pin rating, +10 %
+    c->pin_warn = 9.2f;   c->pin_trip = 10.5f;
     c->safe_w = 250.0f;   c->load_min_w = 150.0f; c->idle_w = 120.0f;
     c->r_base_slot = 0; c->r_base_idle = 0;
 }
+
+#define R_WARN_MIN_DROP 0.12f       // volts that must really be lost before "resistance rising" may warn ...
+#define R_TRIP_MIN_DROP 0.20f       // ... and before "resistance doubled" may trip
 
 static void clear_rail_counters(Guard* g) {
     g->n_vwarn = g->n_vtrip = g->n_dwarn = g->n_dtrip = g->n_rwarn = g->n_rtrip = g->n_pwarn = g->n_ptrip = 0;
@@ -100,21 +115,26 @@ int guard_step(Guard* g, GuardCfg* c, const GuardIn* in) {
         int slot_ok = VALID(in->slot_v) && in->slot_v > 10.5f && in->slot_v < 14.0f;
         int kind = slot_ok ? 1 : 2;
         float d = (slot_ok ? in->slot_v : 0.0f) - in->rail_v;
-        if (g->idle_kind != kind) { g->idle_kind = kind; g->idle_n = 0; g->idle_d = 0; }
+        float amps = (VALID(conn_w) && in->rail_v > 1.0f) ? conn_w / in->rail_v : NA;
+        if (g->idle_kind != kind) { g->idle_kind = kind; g->idle_n = 0; g->idle_d = 0; g->idle_a = 0; }
         if (VALID(conn_w) && conn_w < c->idle_w) {               // learn the no-load offset between the two sensors
             if (g->idle_n < 100000) g->idle_n++;
             float a = g->idle_n < 10 ? 1.0f / g->idle_n : 0.05f;
             g->idle_d += a * (d - g->idle_d);
+            g->idle_a += a * ((VALID(amps) ? amps : 0.0f) - g->idle_a);          // ... and the current that was flowing while it was learned
         }
         float drop = NA;
         if (g->idle_n >= 5) drop = d - g->idle_d;
         else if (kind == 1) drop = d;                            // no idle seen yet: raw slot - rail
-        float amps = (VALID(conn_w) && in->rail_v > 1.0f) ? conn_w / in->rail_v : NA;
         g->amps = amps; g->drop = drop; g->ref_kind = VALID(drop) ? kind : 0;
         g->ref_v = VALID(drop) ? in->rail_v + drop : NA;
 
         if (VALID(drop) && VALID(amps) && amps >= 20.0f) {
-            float r = drop > 0 ? drop / amps * 1000.0f : 0.0f;   // milliohm
+            // Milliohm, as the slope between the idle point and now. An idle card still draws 6-10 A, so the
+            // idle offset already contains some real loss; dividing by the full current would read low at
+            // light load and climb with load, which looks like a rising resistance when nothing has changed.
+            float da = g->idle_n >= 5 ? amps - g->idle_a : amps;
+            float r = (drop > 0 && da >= 8.0f) ? drop / da * 1000.0f : 0.0f;
             if (!g->r_init || g->r_kind != kind) { g->r_s = r; g->r_init = 1; g->r_kind = kind; }
             else g->r_s += 0.35f * (r - g->r_s);
             float* base = kind == 1 ? &c->r_base_slot : &c->r_base_idle;
@@ -129,8 +149,13 @@ int guard_step(Guard* g, GuardCfg* c, const GuardIn* in) {
             }
             count(drop > c->drop_warn, &g->n_dwarn);
             count(drop > c->drop_trip, &g->n_dtrip);
-            count(*base > 0 && g->r_s > *base * c->r_warn_ratio && drop > 0.20f, &g->n_rwarn);
-            count(*base > 0 && g->r_s > *base * c->r_trip_ratio && drop > 0.35f, &g->n_rtrip);
+            // The ratio alone would be hair-trigger at light load, where a few millivolts of sensor noise move
+            // it a lot, so each test also needs a real loss in volts. Measured on an RTX 5090: the drop reading
+            // is steady to about 4 mV, and a healthy cable shows roughly 0.04 V at 22 A.
+            // The smoothed value and the latest reading must both be over, so a short voltage dip cannot leave
+            // the smoothed value counting on by itself after the dip has passed.
+            count(*base > 0 && g->r_s > *base * c->r_warn_ratio && r > *base * c->r_warn_ratio && drop > R_WARN_MIN_DROP, &g->n_rwarn);
+            count(*base > 0 && g->r_s > *base * c->r_trip_ratio && r > *base * c->r_trip_ratio && drop > R_TRIP_MIN_DROP, &g->n_rtrip);
         } else {
             g->n_dwarn = g->n_dtrip = g->n_rwarn = g->n_rtrip = 0;
         }

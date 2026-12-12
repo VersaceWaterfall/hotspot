@@ -194,7 +194,8 @@ static DWORD WINAPI worker(LPVOID arg) {
     int have = sensors_init(g_cfg.gpu);
     s.elevated = s_elevated;
     if (!have) logf_(L"no NVIDIA GPU / driver interface found");
-    double t_slow = 0, sim_t0 = 0, sim_trip = 0; int sim = 0, fps_on = 0, last_state = -1, last_blind = -1;
+    double t_slow = 0, sim_t0 = 0, sim_trip = 0; int sim = 0, fps_on = 0, fps_pref = -1, last_state = -1, last_blind = -1;
+    if (s_elevated) fps_cleanup_stale();
     uint32_t sim_seq = 0x40000000u;
     float throttle_saved = 0;
 
@@ -283,11 +284,21 @@ static DWORD WINAPI worker(LPVOID arg) {
         if (woken || t - t_slow >= (watched ? g_cfg.interval_ms / 1000.0 : 5.0) - 0.05) {
             t_slow = t;
             sensors_slow(&s);
+            // Frames are counted only while the overlay is open in a mode that shows them: closed costs nothing.
             int want = g_cfg.show_fps && s_elevated && g_cfg.mode != MODE_MICRO && g_cfg.visible;
-            if (want && fps_on == 0) fps_on = fps_start() ? 1 : -1;
-            if (!want && fps_on == 1) { fps_stop(); fps_on = 0; }
-            if (!g_cfg.show_fps) fps_on = 0 + (fps_on == 1 ? (fps_stop(), 0) : 0);
-            s.fps_ok = fps_on == 1 && fps_query(&s.fps, &s.fps_low, &s.frame_ms);
+            if (fps_on == 1 && (!want || fps_pref != g_cfg.fps_engine)) { fps_stop(); fps_on = 0; }
+            if (fps_on == -1 && (!g_cfg.show_fps || fps_pref != g_cfg.fps_engine)) fps_on = 0;      // off and on again, or another engine: retry
+            if (want && fps_on == 0) {
+                int r = fps_start(g_cfg.fps_engine, g_cfg.fps_app, g_cfg.fps_ignore);
+                fps_pref = g_cfg.fps_engine;
+                fps_on = r > 0 ? 1 : r < 0 ? 0 : -1;                                                  // r < 0: the last one is still closing
+            }
+            FpsInfo fi; ZeroMemory(&fi, sizeof fi);
+            s.fps_ok = fps_on == 1 && fps_query(&fi);
+            s.fps_src = fps_on == 1 ? fps_engine() : FPSRC_NONE;
+            if (s.fps_ok) { s.fps = fi.fps; s.fps_low = fi.low; s.frame_ms = fi.frame_ms; lstrcpynW(s.fps_app, fi.app, 32); }
+            else s.fps_app[0] = 0;
+            if (fps_on == 1 && !fps_engine()) fps_on = -1;                                            // both engines gave up
             float dt = VALID(s.hotspot) ? s.hotspot : s.core;
             s.h_hot[s.h_pos] = dt; s.h_pw[s.h_pos] = s.power_w; s.h_v[s.h_pos] = s.rail_fresh ? s.rail_v : NA;
             s.h_pos = (s.h_pos + 1) % HIST_N; if (s.h_n < HIST_N) s.h_n++;
@@ -309,7 +320,7 @@ static DWORD WINAPI worker(LPVOID arg) {
         if (watched && tick > (DWORD)g_cfg.interval_ms && g_cfg.interval_ms >= 100) tick = (DWORD)g_cfg.interval_ms;
     }
     if (throttle_saved > 0) sensors_set_power_limit(throttle_saved);
-    fps_stop();
+    fps_shutdown();
     sensors_shutdown();
     return 0;
 }
@@ -358,7 +369,7 @@ static uint32_t view_hash(void) {
     Q(s->hotspot, 1); Q(s->core, 1); Q(s->power_w, 1); Q(s->util, 1);
     if (g_cfg.mode != MODE_MICRO) { Q(s->rail_v, 100); Q(s->fps, 1); }
     if (g_cfg.mode >= MODE_STANDARD) { Q(s->memjn, 1); Q(s->fan_rpm, 0.1f); Q(s->hot_max, 1); Q(s->vram_used, 10); }
-    if (g_cfg.mode == MODE_DETAILED) v[n++] = s->h_pos;
+    if (g_cfg.mode == MODE_DETAILED || g_cfg.mode == MODE_PLAIN) v[n++] = s->h_pos;
 #undef Q
     h = fnv(h, v, n * (int)sizeof(int));
     return fnv(h, s->g_reason, lstrlenW(s->g_reason) * (int)sizeof(wchar_t));
@@ -479,6 +490,7 @@ static void register_hotkeys(void) {
 // ------------------------------------------------------------------ menu ----
 enum { ID_MODE = 1000, ID_THEME = 1100, ID_POS = 1200, ID_SIZE = 1300, ID_OPAC = 1400, ID_RATE = 1500,
        ID_G_ON = 1600, ID_G_ACT = 1610, ID_G_SOUND = 1620, ID_G_THROTTLE, ID_G_TEST, ID_G_TARGETS, ID_G_RESET, ID_G_RELEARN, ID_G_LOG,
+       ID_FPS_ENGINE = 1650,
        ID_VISIBLE = 1700, ID_FPS, ID_FAHR, ID_DRAG, ID_MONITOR, ID_AUTOSTART, ID_ELEVATE, ID_ADMIN_NOW, ID_HELP, ID_EXIT, ID_SETTINGS };
 static const int SIZES[] = { 75, 100, 125, 150, 175, 200 };
 static const int OPACS[] = { 40, 55, 70, 85, 100 };
@@ -520,7 +532,23 @@ static void show_menu(void) {
     sub = CreatePopupMenu();
     for (int i = 0; i < 4; i++) { _snwprintf(b, 96, L"%.1f s", RATES[i] / 1000.0); add(sub, ID_RATE + i, b, g_cfg.interval_ms == RATES[i]); }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Refresh");
-    add(m, ID_FPS, L"Show FPS (needs administrator)", g_cfg.show_fps);
+    sub = CreatePopupMenu();
+    add(sub, ID_FPS, L"Show FPS (needs administrator)", g_cfg.show_fps);
+    AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+    {
+        static int pm = -1; if (pm < 0) pm = fps_presentmon_ok();
+        add(sub, ID_FPS_ENGINE + FPS_AUTO, pm ? L"Counter: automatic (Intel PresentMon)" : L"Counter: automatic (built-in; PresentMon.exe not found)", g_cfg.fps_engine == FPS_AUTO);
+        add(sub, ID_FPS_ENGINE + FPS_PRESENTMON, L"Counter: Intel PresentMon", g_cfg.fps_engine == FPS_PRESENTMON);
+        if (!pm) EnableMenuItem(sub, ID_FPS_ENGINE + FPS_PRESENTMON, MF_BYCOMMAND | MF_GRAYED);
+        add(sub, ID_FPS_ENGINE + FPS_BUILTIN, L"Counter: built-in (lightest)", g_cfg.fps_engine == FPS_BUILTIN);
+        AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+        if (g_view.fps_ok) _snwprintf(b, 160, L"Counting %ls with %ls", g_view.fps_app, g_view.fps_src == FPSRC_PRESENTMON ? L"PresentMon" : L"the built-in counter");
+        else lstrcpyW(b, !s_elevated ? L"Needs administrator" : g_view.fps_src ? L"No game is presenting frames" : L"Not counting (overlay closed, Basic mode or FPS off)");
+        AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, b);
+        if (g_view.fps_src == FPSRC_BUILTIN && fps_presentmon_blocked())
+            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"PresentMon is blocked by another program's stuck tracing session");
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"FPS");
     add(m, ID_FAHR, L"Fahrenheit", g_cfg.fahrenheit);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
 
@@ -590,8 +618,9 @@ static void show_help(void) {
         L"Software cannot see current per pin on most cards, so this is an early warning and a cut-off, not a guarantee. "
         L"Keep the 16-pin plug fully seated and unbent.\n\n"
         APP_CREDIT L"\n"
+        L"Open source under the MIT License: github.com/VersaceWaterfall/hotspot\n"
         L"Includes Nvidia.bin from PawnIO.Modules (CapFrameX, Blacktempel; LGPL-2.1-or-later, github.com/namazso/PawnIO.Modules) "
-        L"and the unmodified PawnIO driver installer by namazso (pawnio.eu).",
+        L"and the unmodified PawnIO driver installer by namazso (pawnio.eu). FPS is measured by Intel PresentMon (MIT), shipped unmodified.",
         s->gpu_name, s_elevated ? L"yes" : L"no", hot, rail, s->power_w, s->limit_w,
         g_cfg.guard.v_trip, g_cfg.guard.drop_trip, g_cfg.guard.r_trip_ratio, g_cfg.guard.pw_trip,
         g_cfg.guard.v_warn, g_cfg.guard.drop_warn, g_cfg.guard.r_warn_ratio, g_cfg.guard.pw_warn,
@@ -621,6 +650,7 @@ static void settings_refresh(void);
 static void on_command(int id) {
     int save = 1;
     if (id >= ID_MODE && id < ID_MODE + MODE_COUNT) g_cfg.mode = id - ID_MODE;
+    if (id >= ID_FPS_ENGINE && id < ID_FPS_ENGINE + FPS_ENGINE_COUNT) g_cfg.fps_engine = id - ID_FPS_ENGINE;
     else if (id >= ID_THEME && id < ID_THEME + render_theme_count()) g_cfg.theme = id - ID_THEME;
     else if (id >= ID_POS && id < ID_POS + 5) g_cfg.corner = id - ID_POS;
     else if (id >= ID_SIZE && id < ID_SIZE + 6) g_cfg.scale_pct = SIZES[id - ID_SIZE];
@@ -1026,6 +1056,40 @@ static int cli_dump(const wchar_t* path) {
     return 0;
 }
 
+// --rail-log <file> [--seconds N]: four times a second, everything the 12V guard works from, plus HWiNFO's own
+// figures for the same rails when it is running. For checking the rail readings under a stepped GPU load.
+static int cli_rail_log(const wchar_t* path, int seconds) {
+    FILE* f = out_open(path); if (!f) return 2;
+    Snapshot s; snap_init(&s);
+    int ok = sensors_init(g_cfg.gpu);
+    fwprintf(f, L"# sensors_init=%d elevated=%d\n", ok, is_elevated());
+    fwprintf(f, L"unix_ms,board_w,rail_src,pin16_v,pin16_w,pin16_a,slot_v,slot_w,load_pct,core_c,hwinfo_pin16_v,hwinfo_slot_v,hwinfo_pin16_w,hwinfo_slot_w,hwinfo_pin16_a,guard_state,guard_drop_v,guard_path_mohm,guard_base_mohm,guard_events\n");
+    if (seconds < 1) seconds = 30;
+    // The same guard the overlay runs, fed the same readings, but with nothing wired to its events: this shows
+    // what it would have concluded without being able to close anything.
+    Guard g; guard_init(&g);
+    GuardCfg gc; guard_defaults(&gc); gc.dry_run = 1;
+    for (int i = 0; i < seconds * 4; i++) {
+        sensors_fast(&s);
+        if (i % 4 == 0) sensors_slow(&s);
+        float h[5]; sensors_hwinfo_rail(h);
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);
+        unsigned long long ms = (((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000ull - 11644473600000ull;
+        GuardIn in; ZeroMemory(&in, sizeof in);
+        in.t = now_s(); in.power_w = s.power_w; in.rail_v = s.rail_v; in.slot_v = s.slot_v; in.rail_w = s.rail_w;
+        in.rail_seq = s.rail_seq; in.rail_fresh = s.rail_fresh; in.pin_n = s.pin_n;
+        for (int k = 0; k < 6; k++) in.pin_a[k] = s.pin_a[k];
+        int ev = guard_step(&g, &gc, &in);
+        fwprintf(f, L"%llu,%.1f,%ls,%.4f,%.2f,%.3f,%.4f,%.2f,%.0f,%.1f,%.4f,%.4f,%.2f,%.2f,%.3f,%d,%.4f,%.3f,%.3f,%d\n", ms, s.power_avg_w, src_name(s.rail_src),   // board_w: NVML's own average, not the sum of the rails
+                 s.rail_v, s.rail_w, s.rail_a, s.slot_v, s.slot_w, s.util, s.core, h[0], h[1], h[2], h[3], h[4],
+                 (int)g.state, g.drop, g.r_init ? g.r_s : 0.0f, gc.r_base_slot > 0 ? gc.r_base_slot : gc.r_base_idle, ev);
+        if (i % 8 == 0) fflush(f);
+        Sleep(250);
+    }
+    sensors_shutdown(); fclose(f);
+    return 0;
+}
+
 // --kill-targets <file>                 list what the kill switch would close (closes nothing)
 // --kill-targets <file> --kill-only X   really close X, and only X, if it is loading the GPU (end-to-end test)
 static int cli_targets(const wchar_t* path, const wchar_t* only) {
@@ -1051,7 +1115,7 @@ static void fake_snapshot(Snapshot* s, int variant) {
     s->power_w = 512; s->power_avg_w = 505; s->limit_w = 575; s->limit_min_w = 400; s->limit_max_w = 600; s->limit_def_w = 575;
     s->rail_src = SRC_NVAPI; s->rail_fresh = 1; s->rail_v = 11.93f; s->slot_v = 12.06f; s->rail_w = 498; s->rail_a = 41.7f;
     s->util = 97; s->vram_used = 14.2f; s->vram_total = 32; s->fan_rpm = 1480; s->fan_pct = 52; s->clock_mhz = 2810; s->vcore_mv = 1015;
-    s->fps = 142; s->fps_low = 97; s->frame_ms = 7.0f; s->fps_ok = 1;
+    s->fps = 142; s->fps_low = 97; s->frame_ms = 7.0f; s->fps_ok = 1; s->fps_src = FPSRC_PRESENTMON; lstrcpyW(s->fps_app, L"game.exe");
     s->prot = PROT_ON;
     s->g_enabled = 1; s->g_action = ACT_KILL_SLEEP; s->g_state = GS_OK; s->g_drop = 0.128f; s->g_res = 3.1f; s->g_res_base = 3.0f; s->g_amps = 41.7f; s->g_conn_w = 498;
     s->hot_min = 41; s->hot_max = 81.6f; s->pw_max = 566; s->v_min = 11.88f;
@@ -1077,6 +1141,12 @@ static void fake_snapshot(Snapshot* s, int variant) {
         s->g_enabled = 0; s->prot = PROT_OFF; s->hotspot = 83.2f; s->hot_max = 84.1f;
     } else if (variant == 6) {       // alarm only
         s->g_action = ACT_ALARM; s->prot = PROT_ALARM_ONLY; s->hotspot = 71.0f;
+    } else if (variant == 7) {       // the widest values each field can show, to check nothing overflows
+        s->hotspot = 104.6f; s->core = 100.4f; s->memjn = 110.0f; s->hot_max = 108.8f;
+        s->power_w = 1024; s->rail_v = 12.48f; s->slot_v = 12.44f; s->rail_w = 988; s->rail_a = 79.2f; s->g_amps = 79.2f; s->g_conn_w = 988;
+        s->g_drop = 1.284f; s->g_res = 16.2f; s->g_res_base = 12.4f;
+        s->util = 100; s->vram_used = 31.8f; s->vram_total = 32; s->fan_rpm = 4250; s->fan_pct = 100; s->clock_mhz = 3105; s->vcore_mv = 1125; s->limit_w = 600;
+        s->fps = 1240; s->fps_low = 1186; s->prot = PROT_UNVERIFIED; s->g_action = ACT_KILL_SHUTDOWN;
     }
 }
 
@@ -1097,10 +1167,10 @@ static void blit(uint32_t* dst, int dw, int dh, const uint32_t* src, int sw, int
 }
 
 // Renders every theme in every mode onto a mock game backdrop so the look can be reviewed without a GPU.
-static int cli_render_test(const wchar_t* dir, float scale) {
+static int cli_render_test(const wchar_t* dir, float scale, int stress) {
     CreateDirectoryW(dir, NULL);
-    Config c = g_cfg; c.locked = 1; c.show_fps = 1; c.fahrenheit = 0;
-    int SW = (int)(1530 * scale), SH = (int)(800 * scale);
+    Config c = g_cfg; c.locked = 1; c.show_fps = 1; c.fahrenheit = stress;      // stress: widest values, in Fahrenheit
+    int SW = (int)(2020 * scale), SH = (int)(890 * scale);
     uint32_t* sheet = (uint32_t*)malloc((size_t)SW * SH * 4);
     uint32_t* tmp = (uint32_t*)malloc((size_t)1000 * 1400 * 4 * (size_t)(scale * scale + 1));
     if (!sheet || !tmp) return 3;
@@ -1116,10 +1186,11 @@ static int cli_render_test(const wchar_t* dir, float scale) {
             { MODE_MICRO, 0, 24, 24 }, { MODE_COMPACT, 0, 24, 90 }, { MODE_STANDARD, 0, 24, 160 }, { MODE_STANDARD, 5, 290, 160 },
             { MODE_MICRO, 1, 24, 520 }, { MODE_MICRO, 6, 216, 520 }, { MODE_COMPACT, 1, 24, 586 }, { MODE_COMPACT, 5, 24, 652 },
             { MODE_DETAILED, 0, 560, 24 }, { MODE_DETAILED, 1, 908, 24 }, { MODE_COMPACT, 4, 560, 660 },
-            { MODE_STANDARD, 2, 1256, 24 }, { MODE_MICRO, 3, 1256, 440 } };
+            { MODE_STANDARD, 2, 1256, 24 }, { MODE_MICRO, 3, 1256, 440 },
+            { MODE_PLAIN, 0, 1530, 24 }, { MODE_PLAIN, 2, 1756, 24 }, { MODE_PLAIN, 1, 1530, 456 }, { MODE_PLAIN, 4, 1756, 456 } };
         c.theme = th;
         for (int i = 0; i < (int)(sizeof cells / sizeof cells[0]); i++) {
-            Snapshot s; fake_snapshot(&s, cells[i].variant);
+            Snapshot s; fake_snapshot(&s, stress && cells[i].variant == 0 ? 7 : cells[i].variant);
             c.mode = cells[i].mode;
             int w, h; render_measure(&c, &s, scale, &w, &h);
             render_draw(tmp, w, h, &c, &s, scale, 1);
@@ -1152,12 +1223,13 @@ static int cli_render_shots(const wchar_t* dir, float scale) {
     if (!tmp) return 3;
     static const struct { const wchar_t* name; int mode, variant; } shots[] = {
         { L"basic", MODE_MICRO, 0 }, { L"compact", MODE_COMPACT, 0 }, { L"standard", MODE_STANDARD, 0 }, { L"detailed", MODE_DETAILED, 0 },
+        { L"plain", MODE_PLAIN, 0 }, { L"plain_ghost", MODE_PLAIN, 0 },
         { L"state_warning", MODE_STANDARD, 2 }, { L"state_closing", MODE_MICRO, 3 }, { L"state_tripped", MODE_COMPACT, 4 },
         { L"state_off", MODE_STANDARD, 5 } };
     wchar_t p[MAX_PATH]; Snapshot s; int w, h, bad = 0;
     for (int i = 0; i < (int)(sizeof shots / sizeof shots[0]); i++) {
         fake_snapshot(&s, shots[i].variant);
-        c.theme = 0; c.mode = shots[i].mode;
+        c.theme = lstrcmpW(shots[i].name, L"plain_ghost") == 0 ? 6 : 0; c.mode = shots[i].mode;
         render_measure(&c, &s, scale, &w, &h);
         ZeroMemory(tmp, (size_t)w * h * 4);
         render_draw(tmp, w, h, &c, &s, scale, 1);
@@ -1186,6 +1258,33 @@ static int cli_render_shots(const wchar_t* dir, float scale) {
     return bad ? 1 : 0;
 }
 
+// Writes what the FPS counter reads, twice a second, so it can be checked against a program whose frame rate is
+// known (test\fpstest.c) or against PresentMon itself:  hotspot.exe --fps-log out.csv [--fps-engine auto|presentmon|builtin] [--seconds 30]
+static int cli_fps_log(const wchar_t* path, const wchar_t* engine, int seconds, int verbose, const wchar_t* app) {
+    FILE* f = out_open(path); if (!f) return 2;
+    if (app && app[0]) lstrcpynW(g_cfg.fps_app, app, 64);
+    fps_private_sessions();
+    int pref = engine && lstrcmpiW(engine, L"presentmon") == 0 ? FPS_PRESENTMON : engine && lstrcmpiW(engine, L"builtin") == 0 ? FPS_BUILTIN : g_cfg.fps_engine;
+    int r = 0;
+    for (int i = 0; i < 40 && (r = fps_start(pref, g_cfg.fps_app, g_cfg.fps_ignore)) < 0; i++) Sleep(100);
+    fwprintf(f, L"# engine=%ls elevated=%d presentmon_ok=%d\n", r == FPSRC_PRESENTMON ? L"presentmon" : r == FPSRC_BUILTIN ? L"builtin" : L"none", is_elevated(), fps_presentmon_ok());
+    fwprintf(f, L"unix_ms,ok,fps,low,frame_ms,pid,app,engine\n");
+    if (r <= 0) { fclose(f); return 3; }
+    if (seconds < 1) seconds = 30;
+    for (int i = 0; i < seconds * 2; i++) {
+        Sleep(500);
+        FpsInfo fi; int ok = fps_query(&fi);
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);
+        unsigned long long ms = (((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000ull - 11644473600000ull;
+        fwprintf(f, L"%llu,%d,%.2f,%.2f,%.3f,%lu,%ls,%d\n", ms, ok, fi.fps, fi.low, fi.frame_ms, fi.pid, fi.app, fi.engine);
+        if (verbose && i % 4 == 3) fps_debug(f);
+        fflush(f);
+    }
+    fps_shutdown();
+    fclose(f);
+    return 0;
+}
+
 // Feeds scripted readings through the guard and prints what it decides.
 typedef struct { const wchar_t* name; int action; } Scenario;
 static void st_log(FILE* f, double t, int ev, const Guard* g) {
@@ -1208,9 +1307,12 @@ static int cli_guard_selftest(const wchar_t* path) {
         L"9 no slot rail: idle-referenced drop grows to 0.8 V (expect WARN, TRIP)",
         L"10 one pin at 11 A on a card that reports pins (expect WARN, TRIP)",
         L"11 driver rail at 4 readings/s: sag to 11.5 V then 11.1 V (expect WARN, TRIP, SAFE)",
-        L"12 driver rail at 4 readings/s: 0.75 s dip to 11.0 V, a load transient (expect nothing)" };
+        L"12 driver rail at 4 readings/s: 0.75 s dip to 11.0 V, a load transient (expect nothing)",
+        L"13 uneven pins at full load: path resistance x1.45, 0.19 V lost (expect WARN only)",
+        L"14 long thin cable, healthy: 0.33 V lost at full load from the first minute (expect only BASELINE)",
+        L"15 healthy 6 mOhm cable: baseline learned at 350 W, then 600 W and warming up 15 % (expect only BASELINE)" };
     int fails = 0;
-    for (int sc = 0; sc < 12; sc++) {
+    for (int sc = 0; sc < 15; sc++) {
         Guard g; guard_init(&g);
         GuardCfg c; guard_defaults(&c);
         if (sc == 7) c.action = ACT_ALARM;
@@ -1234,6 +1336,14 @@ static int cli_guard_selftest(const wchar_t* path) {
             case 8: in.slot_v = NA; if (t > 100) v = 12.03f - 0.80f; break;
             case 10: if (t > 100) v = 11.50f; if (t > 110) v = 11.10f; break;
             case 11: if (t > 100 && t < 100.74) v = 11.00f; break;
+            case 12: if (t > 100) v = 11.84f; break;             // 0.13 V -> 0.19 V at the same current
+            case 13: if (gaming) v = 11.70f; break;
+            case 14: {                                           // real physics: volts = supply - sensor offset - R x current
+                float R = 0.006f * (t > 100 ? 1.0f + 0.15f * (float)fmin((t - 100) / 60.0, 1.0) : 1.0f);
+                p = !gaming ? 110.0f : t > 100 ? 600.0f : 350.0f;
+                float a = p * 0.97f / 11.9f;
+                for (int k = 0; k < 3; k++) { v = 12.05f - 0.010f - R * a; a = p * 0.97f / v; }
+                break; }
             case 9: in.pin_n = 6; for (int k = 0; k < 6; k++) in.pin_a[k] = gaming ? 7.2f : 1.0f; if (t > 100 && !killed) in.pin_a[2] = 9.6f; if (t > 110 && !killed) in.pin_a[2] = 11.0f; break;
             }
             if (killed && sc != 2) p = 70.0f;                    // scenario 3: the load refuses to die
@@ -1245,9 +1355,9 @@ static int cli_guard_selftest(const wchar_t* path) {
             if (ev) { st_log(f, t, ev, &g); seen |= ev; }
             if (ev & GE_TRIP) killed = 1;
         }
-        static const int expect[12] = { GE_BASELINE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_TRIP | GE_KILL2 | GE_FINAL, GE_BASELINE,
+        static const int expect[15] = { GE_BASELINE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_TRIP | GE_KILL2 | GE_FINAL, GE_BASELINE,
             GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, 0, 0, GE_BASELINE | GE_WARN | GE_TRIP, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE,
-            GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE };
+            GE_BASELINE | GE_WARN | GE_TRIP | GE_SAFE, GE_BASELINE, GE_BASELINE | GE_WARN, GE_BASELINE, GE_BASELINE };
         int mask = GE_WARN | GE_TRIP | GE_KILL2 | GE_FINAL | GE_SAFE | GE_BASELINE;
         int ok = ((seen & mask) == expect[sc]) && (sc != 6 || max_blind);
         if (sc == 2) ok = ((seen & mask) & ~GE_WARN) == expect[sc];   // a warning on the way up is acceptable
@@ -1336,6 +1446,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
     if (GetFileAttributesExW(s_log, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 512 * 1024) DeleteFileW(s_log);
 
     int argc = 0; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    // The FPS session watcher (see fps.c): waits for its parent and cleans up after it. Loads nothing else.
+    if (argc >= 5 && !lstrcmpiW(argv[1], L"--fps-watch")) return fps_watch((DWORD)wcstoul(argv[2], NULL, 10), argv[3], argv[4]);
     HMODULE user = GetModuleHandleW(L"user32.dll");
     BOOL (WINAPI *setctx)(HANDLE) = (void*)GetProcAddress(user, "SetProcessDpiAwarenessContext");
     if (setctx) setctx((HANDLE)(LONG_PTR)-4);            // per-monitor v2
@@ -1356,7 +1468,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
     if ((a = arg_value(argc, argv, L"--dump")))           return cli_dump(a);
     if ((a = arg_value(argc, argv, L"--kill-targets")))   return cli_targets(a, arg_value(argc, argv, L"--kill-only"));
     if ((a = arg_value(argc, argv, L"--guard-selftest"))) return cli_guard_selftest(a);
-    if ((a = arg_value(argc, argv, L"--render-test")))    { const wchar_t* sc = arg_value(argc, argv, L"--scale"); return cli_render_test(a, sc && sc[0] ? (float)wcstod(sc, NULL) : 1.0f); }
+    if ((a = arg_value(argc, argv, L"--rail-log")))       { const wchar_t* n = arg_value(argc, argv, L"--seconds"); return cli_rail_log(a, n && n[0] ? _wtoi(n) : 30); }
+    if ((a = arg_value(argc, argv, L"--fps-log")))        { const wchar_t* n = arg_value(argc, argv, L"--seconds"); return cli_fps_log(a, arg_value(argc, argv, L"--fps-engine"), n && n[0] ? _wtoi(n) : 30, arg_value(argc, argv, L"--verbose") != NULL, arg_value(argc, argv, L"--fps-app")); }
+    if ((a = arg_value(argc, argv, L"--render-test")))    { const wchar_t* sc = arg_value(argc, argv, L"--scale"); return cli_render_test(a, sc && sc[0] ? (float)wcstod(sc, NULL) : 1.0f, arg_value(argc, argv, L"--stress") != NULL); }
     if ((a = arg_value(argc, argv, L"--render-shots")))   { const wchar_t* sc = arg_value(argc, argv, L"--scale"); return cli_render_shots(a, sc && sc[0] ? (float)wcstod(sc, NULL) : 2.0f); }
     if (arg_value(argc, argv, L"--install-task"))         return task_install() ? 0 : 1;
     if (arg_value(argc, argv, L"--remove-task"))          return task_remove() ? 0 : 1;

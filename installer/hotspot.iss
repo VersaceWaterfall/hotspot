@@ -2,7 +2,7 @@
 ; build.ps1 passes AppVersion, Stage (the folder with the files to install) and, when signing is set up, Sign.
 
 #ifndef AppVersion
-  #define AppVersion "1.1"
+  #define AppVersion "1.2"
 #endif
 #ifndef Stage
   #define Stage "build\release\app"
@@ -52,6 +52,8 @@ Name: "desktopicon"; Description: "Create a desktop icon"; GroupDescription: "Sh
 Source: "{#Stage}\hotspot.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; The official PawnIO installer, unmodified. Run below if the driver is missing; also used by the button in Settings.
 Source: "{#Stage}\PawnIO_setup.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Intel PresentMon, the official console program, unmodified. hotspot.exe runs it for the FPS counter while the overlay is open.
+Source: "{#Stage}\PresentMon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
